@@ -295,6 +295,15 @@ async fn cancellation_preserves_observed_warning_without_publishing_late_output(
     assert_eq!(result["details"]["warnings"][0]["code"], "dummy_warning");
     assert_eq!(result["details"]["warning_observation"], "complete");
     assert!(result["details"].get("outcome").is_none());
+    let view = service
+        .handle()
+        .get_evidence(&client, &run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view["evidence"]["warning_count"], 1);
+    assert_eq!(view["evidence"]["error"]["code"], "cancelled");
+    assert_eq!(view["evidence"]["output_omitted"], true);
     service.shutdown().await.unwrap();
 }
 
@@ -333,7 +342,11 @@ async fn selected_validation_rejects_ambiguous_and_over_budget_backend_output() 
             "invalid_or_unsupported_json",
         ),
         (
-            format!("\"{}\"", "x".repeat(256 * 1024)),
+            format!("\"{}\"", "x".repeat(256 * 1024 - 2)),
+            "schema_mismatch",
+        ),
+        (
+            format!("\"{}\"", "x".repeat(256 * 1024 - 1)),
             "validation_limit_exceeded",
         ),
     ] {
@@ -367,9 +380,21 @@ async fn selected_validation_rejects_ambiguous_and_over_budget_backend_output() 
             .unwrap();
         let result: Value = serde_json::from_slice(&result.payload).unwrap();
         assert_eq!(result["details"]["validation"]["reason"], reason);
+        let view = service
+            .handle()
+            .get_evidence(&client, &receipt.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view["evidence"]["validation_passed"], false);
+        assert_eq!(view["evidence"]["error"]["code"], reason);
+        assert_eq!(
+            view["evidence"]["output_omitted"],
+            reason == "validation_limit_exceeded"
+        );
         if reason == "validation_limit_exceeded" {
             assert_eq!(result["details"]["output_omitted"], true);
-        } else {
+        } else if reason == "invalid_or_unsupported_json" {
             assert_eq!(
                 result["details"]["outcome"]["output"],
                 r#"{"value":1,"value":2}"#

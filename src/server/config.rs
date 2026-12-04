@@ -113,6 +113,17 @@ struct ProfileSettings {
     scenario: Option<Scenario>,
     #[serde(default)]
     cli: Option<CliSettings>,
+    #[serde(default, deserialize_with = "native_schema")]
+    native_result_schema: Option<serde_json::Value>,
+}
+fn native_schema<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let schema = serde_json::Value::deserialize(d)?;
+    if schema.is_null() {
+        return Err(serde::de::Error::custom("expected a native schema"));
+    }
+    Ok(Some(schema))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -323,7 +334,7 @@ impl ProfileSettings {
     ) -> Result<(BackendProfile, Option<Arc<CliBackend>>), &'static str> {
         let mut cli_backend = None;
         let backend: Arc<dyn ExecutionBackend> = match (self.scenario, self.cli) {
-            (Some(scenario), None) => {
+            (Some(scenario), None) if self.native_result_schema.is_none() => {
                 let scenario = match scenario {
                     Scenario::Success => DummyScenario::Success,
                     Scenario::DelayedSuccess => DummyScenario::DelayedSuccess,
@@ -339,7 +350,15 @@ impl ProfileSettings {
             (None, Some(mut cli)) => {
                 cli.program = root.join(cli.program);
                 cli.helper_program = root.join(cli.helper_program);
-                let backend = Arc::new(CliBackend::new(cli)?);
+                let mut backend = CliBackend::new(cli)?;
+                if let Some(schema) = self.native_result_schema {
+                    if common.runs.max_result_bytes < crate::validation::MIN_VALIDATED_RESULT_BYTES
+                    {
+                        return Err("result_limit_too_small");
+                    }
+                    backend.enable_native_schema(schema)?;
+                }
+                let backend = Arc::new(backend);
                 cli_backend = Some(backend.clone());
                 backend
             }

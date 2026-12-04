@@ -362,7 +362,7 @@ fn existing_version_two_database_preserves_skill_versions_and_adds_registry() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let policy: (String, bool) = connection.query_row("SELECT required_capabilities, enabled FROM skill_policies WHERE skill_id = 'report' AND version = '1'", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
     assert_eq!(policy, ("[]".into(), true));
 }
@@ -407,7 +407,7 @@ fn version_three_preserves_legacy_intents_without_enrolling_them_for_dispatch() 
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     assert_eq!(enrolled, 0);
 }
 
@@ -451,7 +451,7 @@ fn version_four_results_are_preserved_without_retroactive_retention() {
     let policies: i64 = connection
         .query_row("SELECT COUNT(*) FROM run_retention", [], |row| row.get(0))
         .unwrap();
-    assert_eq!((version, policies), (7, 0));
+    assert_eq!((version, policies), (8, 0));
 }
 
 #[test]
@@ -495,7 +495,7 @@ fn version_five_sessions_are_preserved_without_inventing_workspace_bindings() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!((version, bindings), (7, 0));
+    assert_eq!((version, bindings), (8, 0));
 }
 
 #[test]
@@ -533,7 +533,7 @@ fn existing_version_one_database_is_upgraded_without_losing_records() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let created: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'service_jobs')",
@@ -988,22 +988,48 @@ fn concurrent_admissions_share_one_idempotent_run() {
 }
 
 #[test]
+fn failed_evidence_migration_does_not_advance_schema_or_commit_partial_changes() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("collision.sqlite");
+    drop(SqliteStore::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    // Simulate a v6 database with a conflicting column. The preceding v7 migration must roll back too.
+    db.execute_batch("ALTER TABLE attempts DROP COLUMN process_start; ALTER TABLE attempts DROP COLUMN process_pid; PRAGMA user_version=6").unwrap();
+    assert!(matches!(
+        SqliteStore::open(&path),
+        Err(StorageError::Database(_))
+    ));
+    let v: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(v, 6);
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('attempts') WHERE name LIKE 'process_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn newer_schema_is_rejected_without_changing_it() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("storage.sqlite");
     drop(SqliteStore::open(&path).unwrap());
     let connection = Connection::open(&path).unwrap();
-    connection.pragma_update(None, "user_version", 8).unwrap();
+    connection.pragma_update(None, "user_version", 9).unwrap();
     drop(connection);
     assert!(matches!(
         SqliteStore::open(&path),
-        Err(StorageError::UnsupportedSchema(8))
+        Err(StorageError::UnsupportedSchema(9))
     ));
     let connection = Connection::open(&path).unwrap();
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -1416,7 +1442,7 @@ fn version_six_database_gains_empty_process_identity_columns() {
     let connection = Connection::open(&path).unwrap();
     connection
         .execute_batch(
-            "ALTER TABLE attempts DROP COLUMN process_start; ALTER TABLE attempts DROP COLUMN process_pid;",
+            "ALTER TABLE results DROP COLUMN evidence; ALTER TABLE attempts DROP COLUMN process_start; ALTER TABLE attempts DROP COLUMN process_pid;",
         )
         .unwrap();
     connection.pragma_update(None, "user_version", 6).unwrap();
@@ -1426,7 +1452,7 @@ fn version_six_database_gains_empty_process_identity_columns() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('attempts') WHERE name LIKE 'process_%' ORDER BY name")
         .unwrap()

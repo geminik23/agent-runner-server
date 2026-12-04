@@ -141,6 +141,7 @@ struct FinishContext {
 }
 
 pub(crate) struct Candidate {
+    pub facts: super::evidence::Facts,
     pub state: TerminalState,
     pub details: Value,
     pub cleanup: CleanupState,
@@ -150,6 +151,7 @@ pub(crate) struct Candidate {
 impl Candidate {
     pub fn stopped() -> Self {
         Self {
+            facts: Default::default(),
             state: TerminalState::Interrupted,
             details: Value::Null,
             cleanup: CleanupState::Settled,
@@ -1051,6 +1053,7 @@ impl SqliteStore {
             &attempt_id,
             &Candidate {
                 state: TerminalState::Interrupted,
+                facts: super::evidence::Facts::preparation("workspace_recovery_uncertain"),
                 details: json!({"error":"workspace_recovery_uncertain"}),
                 cleanup: CleanupState::Uncertain,
                 disposition: SessionDisposition::Uncertain,
@@ -1115,6 +1118,7 @@ impl SqliteStore {
                     let cause = cause.unwrap_or(StopCause::Interrupted);
                     set_stop(&tx, &namespace, &run_id, cause)?;
                     let mut candidate = Candidate::stopped();
+                    candidate.facts = super::evidence::Facts::recovery();
                     if spawn {
                         candidate.cleanup = CleanupState::Uncertain;
                         candidate.disposition = SessionDisposition::Uncertain;
@@ -1263,7 +1267,8 @@ fn finish_tx(
         _ => Value::Null,
     };
     let mut payload = json!({"state": terminal.as_str(), "details": if stop.is_some() { stopped_details } else { candidate.details.clone() }}).to_string().into_bytes();
-    if payload.len() > max_result_bytes {
+    let reduced = payload.len() > max_result_bytes;
+    if reduced {
         let omitted = warnings.is_none_or(|warnings| !warnings.is_empty());
         if stop.is_some() {
             payload = json!({"state":terminal.as_str(),"details":{"warning_observation":observation.unwrap_or("unavailable"),"warnings_omitted":omitted}}).to_string().into_bytes();
@@ -1317,7 +1322,9 @@ fn finish_tx(
     if tx.execute("UPDATE attempts SET state = ?1, cleanup = ?2, disposition = ?3 WHERE owner_id = ?4 AND client_id = ?5 AND run_id = ?6 AND attempt_id = ?7", params![terminal.as_str(), cleanup, disposition, namespace.owner_id, namespace.client_id, run_id, attempt_id])? != 1 {
         return Err(StorageError::InvalidState);
     }
-    if tx.execute("INSERT INTO results (owner_id, client_id, run_id, revision, payload) VALUES (?1, ?2, ?3, '1', ?4)", params![namespace.owner_id, namespace.client_id, run_id, payload])? != 1 {
+    let evidence =
+        super::evidence::encode(candidate, &state, spawn, terminal, stop.is_some(), reduced)?;
+    if tx.execute("INSERT INTO results (owner_id, client_id, run_id, revision, payload, evidence) VALUES (?1, ?2, ?3, '1', ?4, ?5)", params![namespace.owner_id, namespace.client_id, run_id, payload, evidence])? != 1 {
         return Err(StorageError::InvalidState);
     }
     let sequence: i64 = tx.query_row("SELECT COALESCE(MAX(sequence), -1) + 1 FROM events WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3", params![namespace.owner_id, namespace.client_id, run_id], |row| row.get(0))?;
@@ -1381,7 +1388,7 @@ fn finish_tx(
     Ok(())
 }
 
-fn is_terminal(state: &str) -> bool {
+pub(super) fn is_terminal(state: &str) -> bool {
     matches!(
         state,
         "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted"

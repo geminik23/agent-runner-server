@@ -37,6 +37,7 @@ use crate::{
     storage::{
         AdmissionOutcome, EventSummary, Namespace, RunSummary, SqliteStore, StorageError,
         StoredResult, TerminalState,
+        evidence::Facts,
         service::{Candidate, ClaimedJob, ServiceAdmission, ServiceClock, StopCause},
     },
     workspace::{
@@ -185,6 +186,8 @@ struct Manifest {
     policy_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspacePlan>,
     #[serde(default)]
@@ -651,6 +654,13 @@ impl RunHandle {
                             let profile = profiles
                                 .get(approved.profile_id())
                                 .ok_or(AccessError::Forbidden)?;
+                            let native = profile.backend.native_result_schema();
+                            if native.is_some() != request.native_output
+                                || (request.native_output
+                                    && request.result_schema.as_ref() != native)
+                            {
+                                return Err(AccessError::InvalidRequest);
+                            }
                             let metadata = profile.backend.metadata();
                             if metadata.runtime != approved.runtime()
                                 || metadata.runtime.len().saturating_add(
@@ -691,6 +701,7 @@ impl RunHandle {
                                     crate::storage::skills::POLICY_REVISION.to_owned(),
                                 ),
                                 result_schema: request.result_schema.clone(),
+                                native_output: request.native_output,
                                 workspace: workspace.clone(),
                                 independent_new_sessions,
                             };
@@ -945,6 +956,47 @@ impl RunHandle {
                 Ok((grant, profile.backend.metadata()))
             })
             .collect()
+    }
+
+    pub(crate) fn output_capabilities(
+        &self,
+        client: &AuthenticatedClient,
+    ) -> Result<Value, ServiceError> {
+        let mut profiles = Vec::new();
+        for (grant, metadata) in self.allowed_profiles(client)? {
+            let backend = &self.shared.profiles[&grant.profile_id].backend;
+            let native = backend.native_result_schema().is_some();
+            profiles.push(json!({"profile_id":grant.profile_id,"runtime":metadata.runtime,
+                "text":!native,"result_schema":self.shared.limits.max_result_bytes >= crate::validation::MIN_VALIDATED_RESULT_BYTES,
+                "native_output":if native {"required"} else {"unavailable"}}));
+        }
+        Ok(json!({"profiles":profiles}))
+    }
+
+    /// Read bounded terminal observations without retrieving the stored result payload.
+    pub async fn get_evidence(
+        &self,
+        client: &AuthenticatedClient,
+        run_id: &str,
+    ) -> Result<Option<Value>, ServiceError> {
+        let _intake = self.reserve_resource_call(run_id)?;
+        let access = Arc::clone(&self.shared.access);
+        let client = client.clone();
+        let run_id = run_id.to_owned();
+        let limit = self.shared.limits.max_event_bytes;
+        self.shared
+            .database
+            .call(move |store| {
+                access
+                    .with_permissions(&client, &[Scope::RunRead], |namespace, limits| {
+                        validate_resource_id(&run_id, limits)?;
+                        store
+                            .service_evidence(namespace, &run_id, limit)
+                            .map_err(Into::into)
+                    })
+                    .map_err(Into::into)
+            })
+            .await
     }
 
     /// Reads result availability without a race between independent status and result calls.
@@ -1847,6 +1899,16 @@ async fn finish_prelaunch_with_cleanup(
     reason: &'static str,
     cleanup: CleanupState,
 ) -> Result<(), ServiceError> {
+    finish_prelaunch_observed(shared, job, reason, cleanup, Facts::preparation(reason)).await
+}
+
+async fn finish_prelaunch_observed(
+    shared: &Shared,
+    job: &ClaimedJob,
+    reason: &'static str,
+    cleanup: CleanupState,
+    facts: Facts,
+) -> Result<(), ServiceError> {
     let job = job.clone();
     let limit = shared.limits.max_result_bytes;
     let shutdown = shared.shutdown.clone();
@@ -1865,6 +1927,7 @@ async fn finish_prelaunch_with_cleanup(
                 .service_finish(
                     &job,
                     &Candidate {
+                        facts,
                         state: TerminalState::Failed,
                         details: json!({"error": reason}),
                         cleanup,
@@ -1912,16 +1975,16 @@ async fn preflight_backend(
     shared: &Shared,
     job: &ClaimedJob,
     backend: &dyn ExecutionBackend,
-) -> Result<bool, ServiceError> {
+) -> Result<Option<Facts>, ServiceError> {
     let cancellation = shared.shutdown.child_token();
     let preflight = backend.preflight(cancellation.clone());
     tokio::pin!(preflight);
     loop {
         tokio::select! {
-            result = &mut preflight => return Ok(result.is_ok()),
-            _ = shared.shutdown.cancelled() => { cancellation.cancel(); return Ok(false); },
+            result = &mut preflight => return Ok(result.err().map(|e| Facts::preflight(Some(&e)))),
+            _ = shared.shutdown.cancelled() => { cancellation.cancel(); return Ok(Some(Facts::preflight(None))); },
             _ = tokio::time::sleep(shared.limits.poll_interval) => {
-                if job_stopped(shared, job).await? { cancellation.cancel(); return Ok(false); }
+                if job_stopped(shared, job).await? { cancellation.cancel(); return Ok(Some(Facts::preflight(None))); }
             }
         }
     }
@@ -1948,6 +2011,9 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                 != Some(crate::storage::skills::COMPILER_REVISION)
                 || manifest.policy_revision.as_deref()
                     != Some(crate::storage::skills::POLICY_REVISION)))
+        || profile.backend.native_result_schema().is_some() != manifest.native_output
+        || (manifest.native_output
+            && profile.backend.native_result_schema() != manifest.result_schema.as_ref())
         || manifest.profile_revision != profile.revision
         || manifest.metadata() != job.metadata
         || profile.backend.metadata() != job.metadata
@@ -1985,10 +2051,18 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
             })
             .await?;
     }
-    if job_stopped(shared, &job).await?
-        || !preflight_backend(shared, &job, profile.backend.as_ref()).await?
-    {
+    if job_stopped(shared, &job).await? {
         return finish_prelaunch(shared, &job, "backend_compatibility_unavailable").await;
+    }
+    if let Some(facts) = preflight_backend(shared, &job, profile.backend.as_ref()).await? {
+        return finish_prelaunch_observed(
+            shared,
+            &job,
+            "backend_compatibility_unavailable",
+            CleanupState::Settled,
+            facts,
+        )
+        .await;
     }
     let journal_key = manifest.workspace.as_ref().map(|_| JournalKey {
         owner_id: job.namespace.owner_id.clone(),
@@ -2606,6 +2680,7 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                 uncertain_candidate("invalid_backend_observation")
             } else if !result_within_limit(&result, shared.limits.max_result_bytes) {
                 Candidate {
+                    facts: Facts::execution(&result).oversized(),
                     state: TerminalState::Failed,
                     details: json!({"error": "result_limit_exceeded"}),
                     cleanup: result.cleanup,
@@ -2631,6 +2706,7 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                 };
                 let validated = manifest.result_schema.is_some()
                     && matches!(&result.outcome, ExecutionOutcome::Succeeded { .. });
+                let facts = Facts::execution(&result);
                 let (state, details, output_omitted) = match result.outcome {
                     ExecutionOutcome::Succeeded { .. }
                         if validation_error == Some("validation_limit_exceeded") =>
@@ -2677,6 +2753,11 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                     };
                 }
                 Candidate {
+                    facts: if validated {
+                        facts.validated(validation_error)
+                    } else {
+                        facts
+                    },
                     state,
                     details,
                     cleanup: result.cleanup,
@@ -2802,6 +2883,7 @@ fn proven_unstarted_candidate(
         WarningObservation::Unavailable => "unavailable",
     };
     Some(Candidate {
+        facts: Facts::execution(result),
         state,
         details: json!({"outcome":outcome,"warnings":warnings,"warning_observation":observation}),
         cleanup: CleanupState::Settled,
@@ -2811,6 +2893,7 @@ fn proven_unstarted_candidate(
 
 fn uncertain_candidate(reason: &'static str) -> Candidate {
     Candidate {
+        facts: Facts::invalid_observation(reason),
         state: TerminalState::Failed,
         details: json!({"error": reason}),
         cleanup: CleanupState::Uncertain,

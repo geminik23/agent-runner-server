@@ -937,6 +937,7 @@ async fn rest(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     }
     let (name, args) = match (method, path.as_slice()) {
         (&Method::GET, ["", "v1", "agents"]) => ("agents_list", json!({})),
+        (&Method::GET, ["", "v1", "agents", "capabilities"]) => ("agents_capabilities", json!({})),
         (&Method::GET, ["", "v1", "destinations"]) => ("destinations_list", json!({})),
         (&Method::POST, ["", "v1", "hooks"]) => ("hooks_register", body),
         (&Method::POST, ["", "v1", "hooks", "list"]) => ("hooks_list", body),
@@ -1004,6 +1005,9 @@ async fn rest(State(shared): State<Arc<Shared>>, request: Request) -> Response {
         (&Method::POST, ["", "v1", "runs"]) => ("agents_start", body),
         (&Method::GET, ["", "v1", "runs", id]) => ("runs_get", json!({"run_id":id})),
         (&Method::GET, ["", "v1", "runs", id, "result"]) => ("runs_result", json!({"run_id":id})),
+        (&Method::GET, ["", "v1", "runs", id, "evidence"]) => {
+            ("runs_evidence", json!({"run_id":id}))
+        }
         (&Method::GET, ["", "v1", "runs", id, "events"]) => {
             let mut after = None;
             let mut limit = None;

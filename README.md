@@ -24,6 +24,8 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 - Prompts, skills and results are stored in SQLite in plaintext. Protect the database and its backups; model usage costs and data transmission follow the CLI/provider configuration.
 - Real MCP host integrations have not been validated. Webhook and Notion connectors are synthetic-test-only, not production integrations.
 
+**Database upgrade:** Opening a supported v1–v7 database for normal use migrates it atomically to v8. Stop the daemon and make a recoverable backup before upgrading. Older binaries reject v8. Keep workspace and native-state ownership records with their original database; rolling back only the database can lose launch history. Existing results are not reinterpreted or backfilled.
+
 ## Build
 
 ```sh
@@ -188,9 +190,11 @@ All REST bodies are JSON. MCP clients call the tool with the same arguments.
 | Purpose | REST | MCP tool |
 |---|---|---|
 | Profiles and workspaces you may use | `GET /v1/agents` | `agents_list` |
+| Configured output modes | `GET /v1/agents/capabilities` | `agents_capabilities` |
 | Submit or replay a run | `POST /v1/runs` | `agents_start` |
 | Run status | `GET /v1/runs/{run_id}` | `runs_get` |
 | Run result | `GET /v1/runs/{run_id}/result` | `runs_result` |
+| Execution evidence without output | `GET /v1/runs/{run_id}/evidence` | `runs_evidence` |
 | Run events | `GET /v1/runs/{run_id}/events?limit=10&after=0` | `runs_events` |
 | Cancel a run | `POST /v1/runs/{run_id}/cancel` | `runs_cancel` |
 | Skills | `POST /v1/skills`, `GET /v1/skills`, `GET`/`POST /v1/skill-defaults`, ... | `skills_*` |
@@ -198,7 +202,7 @@ All REST bodies are JSON. MCP clients call the tool with the same arguments.
 | Inbox | `POST /v1/inbox/list`, `POST /v1/inbox/ack` | `inbox_list`, `inbox_ack` |
 | Delivery state | `POST /v1/deliveries/list`, `POST /v1/deliveries/reconcile` | `runs_deliveries`, `delivery_reconcile` |
 
-A run request has `profile_id`, `workspace_id`, `idempotency_key` and `input.request`, plus optional `session`, `skills`, `hooks` and `result_schema`:
+A run request has `profile_id`, `workspace_id`, `idempotency_key` and `input.request`, plus optional `session`, `skills`, `hooks`, `result_schema` and `native_output`:
 
 - `"session": {"mode": "new"}` (default) starts a session.
 - `"session": {"mode": "resume", "session_id": "..."}` continues a server session.
@@ -207,6 +211,59 @@ A run request has `profile_id`, `workspace_id`, `idempotency_key` and `input.req
 New submissions return `202`, replays `200` with `"replay": true`. A different request with the same key returns `409`, a busy session `409 session_busy`, and a full queue `429`. Run states are `queued`, `preparing`, `running` and the terminal states `succeeded`, `failed`, `cancelled`, `timed_out` and `interrupted`.
 
 MCP is served at `/mcp` and accepts protocol revisions `2026-07-28`, `2025-11-25` and `2025-06-18`.
+
+### Reading execution evidence
+
+Use `runs_evidence` with `run_read` to inspect the outcome without downloading the result. The existing result response still carries the original UTF-8 or base64 bytes. For example, if an executable is replaced before preflight:
+
+```json
+{
+  "run_id": "example",
+  "state": "failed",
+  "availability": "available",
+  "evidence": {
+    "phase": "preflight",
+    "dispatch": "proven_unstarted",
+    "cleanup": "settled",
+    "session_disposition": "not_applicable",
+    "warning_observation": null,
+    "warning_count": null,
+    "warnings_omitted": false,
+    "output_omitted": false,
+    "validation_passed": null,
+    "error": {"category": "compatibility", "code": "executable_changed"}
+  }
+}
+```
+
+`evidence` is null while `pending`, after `expired`, and for `available` results without a recorded observation (including pre-upgrade results). `started_or_unknown` does not prove the agent started. Cleanup and session disposition describe the terminal decision, not current reservations. A warning count of zero with partial coverage is not evidence that every tool succeeded. A null `validation_passed` means no validation decision is reported. Check external effects before retrying.
+
+### Selecting an output contract
+
+`agents_capabilities` requires `run_start` and lists only granted profiles. `text`, `result_schema` and `native_output` describe configured output modes, not login, model availability or provider compatibility.
+
+On ordinary profiles, `result_schema` checks the final answer **after** execution; it does not instruct the model. Include the output requirements in your prompt. Each schema node has exactly one type:
+
+- `object`: `properties`, unique `required` names and boolean `additionalProperties`.
+- `array`: `items`, `minItems`, `maxItems`. `string`: `enum` (1–128 distinct strings), `minLength`, `maxLength` (Unicode scalar values).
+- `number` and `integer`: inclusive `minimum` and `maximum`. `integer` accepts integer tokens representable as signed or unsigned 64-bit integers, not `1.0`. `boolean` and `null` have no additional keywords.
+
+Limits are depth 12 (root at zero), 128 schema nodes, 262144 validated output bytes and the configured request/result limits. Unsupported keywords, inverted bounds and duplicate JSON keys are rejected. Validation failure does not trigger another invocation.
+
+**Experimental Claude native mode:** Create a separate, version-pinned Claude print profile with JSON output for both new and resumed sessions. At the profile level, alongside `cli`, set `native_result_schema` to a bounded object schema. Do not add `--json-schema` to the profile arguments yourself. The runner passes only the operator's schema as a process argument, so keep secrets out of it. Use a new revision when changing the profile. None of the shipped profiles enables this mode.
+
+For a profile named `claude-json` configured with the schema below, submit:
+
+```json
+{
+  "profile_id": "claude-json", "workspace_id": "repo", "idempotency_key": "color-1",
+  "input": {"request": "Pick a color."},
+  "native_output": true,
+  "result_schema": {"type":"object","properties":{"color":{"type":"string"}},"required":["color"],"additionalProperties":false}
+}
+```
+
+A `required` profile needs both `native_output: true` and the same schema. An `unavailable` profile rejects native requests. The runner reads `structured_output`, validates it again and returns the JSON as the existing output string. Missing structured output fails without falling back to text. This path has been tested with fixtures, not certified against a live Claude model.
 
 ## Testing
 

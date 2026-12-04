@@ -2,6 +2,7 @@
 
 mod completion;
 pub(crate) mod dispatch;
+pub(crate) mod evidence;
 pub(crate) mod hooks;
 pub(crate) mod inbox;
 mod quarantine;

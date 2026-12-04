@@ -1237,7 +1237,7 @@ async fn modern_discovery_tools_and_cross_transport_replay_execute_once() {
             .as_array()
             .unwrap()
             .len(),
-        6
+        8
     );
     let profiles = f.tool("agents_list", json!({}), &full).await;
     assert_eq!(
@@ -1315,7 +1315,7 @@ async fn sdk_client_discovers_calls_and_replays_across_real_http() {
         )
         .await
         .unwrap();
-    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 6);
+    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 8);
     let args = start("sdk-client").as_object().unwrap().clone();
     let result = client
         .call_tool(CallToolRequestParams::new("agents_start").with_arguments(args))
@@ -1483,7 +1483,7 @@ async fn scopes_namespace_revocation_and_client_info_do_not_establish_identity()
             .as_array()
             .unwrap()
             .len(),
-        3
+        4
     );
     assert_eq!(
         f.modern(
@@ -1682,6 +1682,12 @@ async fn pending_pagination_explicit_cancel_and_failed_run_are_normal_read_resul
     let r = f.tool("runs_result", json!({"run_id":id}), &full).await;
     assert_eq!(r["result"]["structuredContent"]["availability"], "pending");
     assert_eq!(r["result"]["isError"], false);
+    let evidence = f.tool("runs_evidence", json!({"run_id":id}), &full).await;
+    assert_eq!(
+        evidence["result"]["structuredContent"]["availability"],
+        "pending"
+    );
+    assert!(evidence["result"]["structuredContent"]["evidence"].is_null());
     let r = f
         .client
         .get(format!("{}/v1/runs/{id}/events?limit=1", f.url))
@@ -2710,6 +2716,73 @@ async fn continuously_dripping_headers_cannot_hold_a_connection_forever() {
 }
 
 #[tokio::test]
+async fn output_capabilities_use_start_grants_and_omit_operator_settings() {
+    let f = Fixture::new(DummyScenario::Success).await;
+    let start = token("start", 8);
+    let url = format!("{}/v1/agents/capabilities", f.url);
+    assert_eq!(
+        f.client
+            .get(&url)
+            .bearer_auth(token("read", 9))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let view = payload(f.client.get(&url).bearer_auth(&start).send().await.unwrap()).await;
+    assert_eq!(
+        view,
+        json!({"profiles":[{"profile_id":"profile","runtime":"dummy","text":true,"result_schema":true,"native_output":"unavailable"}]})
+    );
+    assert_eq!(
+        f.tool("agents_capabilities", json!({}), &start).await["result"]["structuredContent"],
+        view
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn evidence_is_scoped_consistent_and_excludes_output() {
+    let f = Fixture::new(DummyScenario::PartialWarnings).await;
+    let full = token("full", 7);
+    let receipt = payload(
+        f.post("/v1/runs", &start("facts"), &full)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id = receipt["run_id"].as_str().unwrap();
+    f.wait_terminal(id).await;
+    let get = |cred: String| {
+        f.client
+            .get(format!("{}/v1/runs/{id}/evidence", f.url))
+            .bearer_auth(cred)
+            .send()
+    };
+    assert_eq!(get(token("start", 8)).await.unwrap().status(), 403);
+    assert_eq!(get(token("other", 10)).await.unwrap().status(), 404);
+    let view = payload(get(token("read", 9)).await.unwrap()).await;
+    assert_eq!(view["availability"], "available");
+    assert_eq!(view["state"], "succeeded");
+    assert_eq!(view["evidence"]["dispatch"], "started_or_unknown");
+    assert_eq!(view["evidence"]["warning_observation"], "partial");
+    assert_eq!(view["evidence"]["warning_count"], 1);
+    assert_eq!(view["evidence"]["cleanup"], "settled");
+    assert_eq!(view["evidence"]["session_disposition"], "reusable");
+    assert!(view["evidence"]["error"].is_null());
+    assert!(!view.to_string().contains("Scripted"));
+    assert_eq!(
+        f.tool("runs_evidence", json!({"run_id":id}), &full).await["result"]["structuredContent"],
+        view
+    );
+    let old = f.tool("runs_result", json!({"run_id":id}), &full).await;
+    assert!(old["result"]["structuredContent"].get("evidence").is_none());
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn selected_result_schema_is_pinned_validated_and_shared_across_transports() {
     let f = Fixture::new(DummyScenario::StructuredSuccess).await;
     let full = token("full", 7);
@@ -2726,12 +2799,31 @@ async fn selected_result_schema_is_pinned_validated_and_shared_across_transports
     assert!(f.backend.captured_inputs().is_empty());
 
     let mut request = start("valid-schema");
-    request["result_schema"] = json!({"type":"object","required":["message"],"properties":{"message":{"type":"string"}},"additionalProperties":false});
+    request["result_schema"] = json!({"type":"object","required":["message"],"properties":{"message":{"type":"string","enum":["synthetic"],"minLength":9,"maxLength":9}},"additionalProperties":false});
+    let mut native = request.clone();
+    native["native_output"] = json!(true);
+    assert_eq!(
+        f.post("/v1/runs", &native, &full)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(f.backend.captured_inputs().is_empty());
     let response = f.post("/v1/runs", &request, &full).send().await.unwrap();
     assert_eq!(response.status(), 202);
     let receipt = payload(response).await;
     let id = receipt["run_id"].as_str().unwrap();
     assert_eq!(f.wait_terminal(id).await["state"], "succeeded");
+    assert_eq!(
+        f.post("/v1/runs", &native, &full)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
     let replay = f.tool("agents_start", request.clone(), &full).await;
     assert_eq!(replay["result"]["structuredContent"]["run_id"], id);
     assert_eq!(replay["result"]["structuredContent"]["replay"], true);
@@ -2758,6 +2850,16 @@ async fn selected_result_schema_is_pinned_validated_and_shared_across_transports
     let receipt = payload(f.post("/v1/runs", &changed, &full).send().await.unwrap()).await;
     let failed = receipt["run_id"].as_str().unwrap();
     assert_eq!(f.wait_terminal(failed).await["state"], "failed");
+    let failed_view = f
+        .tool("runs_evidence", json!({"run_id":failed}), &full)
+        .await;
+    let facts = &failed_view["result"]["structuredContent"]["evidence"];
+    assert_eq!(
+        facts["error"],
+        json!({"code":"schema_mismatch","category":"validation"})
+    );
+    assert_eq!(facts["validation_passed"], false);
+    assert_eq!(facts["session_disposition"], "reusable");
     let result = f.tool("runs_result", json!({"run_id":failed}), &full).await;
     let data: Value = serde_json::from_str(
         result["result"]["structuredContent"]["data"]
@@ -3199,6 +3301,10 @@ async fn expired_result_and_events_keep_cross_transport_replay_and_namespace_iso
         .unwrap();
     assert_eq!(rest_result.status(), 200);
     assert_eq!(payload(rest_result).await["availability"], "expired");
+    let expired = f.tool("runs_evidence", json!({"run_id":id}), &full).await;
+    let view = &expired["result"]["structuredContent"];
+    assert_eq!(view["availability"], "expired");
+    assert!(view["evidence"].is_null());
     let events = f
         .tool("runs_events", json!({"run_id":id,"limit":1}), &full)
         .await;

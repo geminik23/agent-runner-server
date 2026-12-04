@@ -11,16 +11,18 @@ use super::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const APPLICATION_ID: i64 = 0x41525353;
-const INITIAL_MIGRATION: &str = include_str!("../../migrations/0001_initial.sql");
-const RUN_SERVICE_MIGRATION: &str = include_str!("../../migrations/0002_run_service.sql");
-const SKILL_REGISTRY_MIGRATION: &str = include_str!("../../migrations/0003_skill_registry.sql");
-const COMPLETION_DELIVERY_MIGRATION: &str =
-    include_str!("../../migrations/0004_completion_delivery.sql");
-const RUN_RETENTION_MIGRATION: &str = include_str!("../../migrations/0005_run_retention.sql");
-const WORKSPACE_MIGRATION: &str = include_str!("../../migrations/0006_workspace_coordination.sql");
-const PROCESS_IDENTITY_MIGRATION: &str = include_str!("../../migrations/0007_process_identity.sql");
+const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
+    include_str!("../../migrations/0001_initial.sql"),
+    include_str!("../../migrations/0002_run_service.sql"),
+    include_str!("../../migrations/0003_skill_registry.sql"),
+    include_str!("../../migrations/0004_completion_delivery.sql"),
+    include_str!("../../migrations/0005_run_retention.sql"),
+    include_str!("../../migrations/0006_workspace_coordination.sql"),
+    include_str!("../../migrations/0007_process_identity.sql"),
+    include_str!("../../migrations/0008_run_evidence.sql"),
+];
 
 /// Owns a synchronous SQLite connection; async callers must avoid blocking their runtime.
 pub struct SqliteStore {
@@ -62,58 +64,17 @@ impl SqliteStore {
                 if occupied {
                     return Err(StorageError::InvalidDatabase);
                 }
-                transaction.execute_batch(INITIAL_MIGRATION)?;
-                transaction.execute_batch(RUN_SERVICE_MIGRATION)?;
-                transaction.execute_batch(SKILL_REGISTRY_MIGRATION)?;
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
                 transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
-            (APPLICATION_ID, 1) => {
-                transaction.execute_batch(RUN_SERVICE_MIGRATION)?;
-                transaction.execute_batch(SKILL_REGISTRY_MIGRATION)?;
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 2) => {
-                transaction.execute_batch(SKILL_REGISTRY_MIGRATION)?;
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 3) => {
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 4) => {
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 5) => {
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 6) => {
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, SCHEMA_VERSION) => {}
+            (APPLICATION_ID, 1..=SCHEMA_VERSION) => {}
             (APPLICATION_ID, other) => return Err(StorageError::UnsupportedSchema(other)),
             _ => return Err(StorageError::InvalidDatabase),
+        }
+        if version < SCHEMA_VERSION {
+            for migration in &MIGRATIONS[version as usize..] {
+                transaction.execute_batch(migration)?;
+            }
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
         Ok(Self { connection })

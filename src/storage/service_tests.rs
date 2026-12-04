@@ -52,11 +52,80 @@ fn admission(key: &str) -> ServiceAdmission {
 
 fn success() -> Candidate {
     Candidate {
+        facts: Default::default(),
         state: TerminalState::Succeeded,
         details: json!({"output": "done"}),
         cleanup: CleanupState::Settled,
         disposition: SessionDisposition::Reusable,
     }
+}
+
+#[test]
+fn evidence_is_atomic_bounded_and_original_across_recovery_and_migration() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("evidence.sqlite");
+    let mut store = SqliteStore::open(&path).unwrap();
+    let input = admission("crash");
+    store.service_admit(&input).unwrap();
+    let job = store.service_claim(1000).unwrap().unwrap();
+    store.service_launch(&job, 1001).unwrap();
+    let view = |store: &SqliteStore| {
+        store
+            .service_evidence(&input.namespace, &job.run_id, 1024)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(view(&store)["availability"], "pending");
+    store.connection.execute_batch("CREATE TRIGGER abort_finish BEFORE INSERT ON events WHEN NEW.kind='run.finished' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(store.service_finish(&job, &success(), 1002, 1024).is_err());
+    assert_eq!(view(&store)["availability"], "pending");
+    store
+        .connection
+        .execute_batch("DROP TRIGGER abort_finish")
+        .unwrap();
+    store.service_recover(1003).unwrap();
+    let original = view(&store);
+    assert_eq!(original["state"], "interrupted");
+    let e = &original["evidence"];
+    assert_eq!(e["phase"], "recovery");
+    assert_eq!(e["dispatch"], "started_or_unknown");
+    assert_eq!(e["cleanup"], "uncertain");
+    assert_eq!(e["error"]["code"], "interrupted");
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(original, view(&store));
+    let before = store
+        .get_result(&input.namespace, &job.run_id)
+        .unwrap()
+        .unwrap()
+        .payload;
+    store
+        .connection
+        .execute_batch("ALTER TABLE results DROP COLUMN evidence; PRAGMA user_version=7")
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let legacy = view(&store);
+    assert_eq!(legacy["availability"], "available");
+    assert!(legacy["evidence"].is_null());
+    assert_eq!(
+        store
+            .get_result(&input.namespace, &job.run_id)
+            .unwrap()
+            .unwrap()
+            .payload,
+        before
+    );
+    assert!(
+        store
+            .service_replay(
+                &input.namespace,
+                &input.idempotency_key,
+                &input.normalized_request
+            )
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -442,6 +511,7 @@ fn queued_unstarted_session_does_not_block_settlement_of_uncertain_native_state(
     let job = store.service_claim(1000).unwrap().unwrap();
     store.service_launch(&job, 1001).unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({}),
         cleanup: CleanupState::Uncertain,
@@ -483,6 +553,7 @@ fn parallel_unidentified_sessions_require_complete_verified_batch_before_settlem
     let job_b = store.service_claim(1002).unwrap().unwrap();
     store.service_launch(&job_b, 1003).unwrap();
     let uncertain = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({}),
         cleanup: CleanupState::Uncertain,
@@ -945,6 +1016,7 @@ fn completion_intents_cover_queued_cancel_timeout_and_prelaunch_failure() {
             "failed" => {
                 let job = store.service_claim(1000).unwrap().unwrap();
                 let candidate = Candidate {
+                    facts: Default::default(),
                     state: TerminalState::Failed,
                     details: json!({"error":"prelaunch"}),
                     cleanup: CleanupState::Settled,
@@ -953,6 +1025,15 @@ fn completion_intents_cover_queued_cancel_timeout_and_prelaunch_failure() {
                 store.service_finish(&job, &candidate, 1001, 1024).unwrap();
             }
             _ => unreachable!(),
+        }
+        let view = store
+            .service_evidence(&input.namespace, &run.run_id, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view["evidence"]["dispatch"], "proven_unstarted");
+        if state != "failed" {
+            assert_eq!(view["evidence"]["phase"], "queue");
+            assert_eq!(view["evidence"]["error"]["code"], state);
         }
         let deliveries = store.get_deliveries(&input.namespace, &run.run_id).unwrap();
         assert_eq!(deliveries.len(), 1, "{state}");
@@ -1115,12 +1196,19 @@ fn completion_filter_uses_result_limit_failure_not_backend_success() {
     let job = store.service_claim(1000).unwrap().unwrap();
     store.service_launch(&job, 1001).unwrap();
     let large = Candidate {
+        facts: Default::default(),
         state: TerminalState::Succeeded,
         details: json!({"output":"x".repeat(1024)}),
         cleanup: CleanupState::Settled,
         disposition: SessionDisposition::Uncertain,
     };
     store.service_finish(&job, &large, 1002, 128).unwrap();
+    let view = store
+        .service_evidence(&input.namespace, &run.run_id, 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view["evidence"]["error"]["code"], "result_limit_exceeded");
+    assert_eq!(view["evidence"]["output_omitted"], true);
     let deliveries = store.get_deliveries(&input.namespace, &run.run_id).unwrap();
     assert_eq!(deliveries.len(), 1);
     let payload: serde_json::Value = serde_json::from_slice(&deliveries[0].payload).unwrap();
@@ -1600,6 +1688,7 @@ fn validation_failure_reason_survives_result_encoding_limit() {
     let job = store.service_claim(1000).unwrap().unwrap();
     store.service_launch(&job, 1001).unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({"validation":{"status":"failed","reason":"schema_mismatch"},"warnings":["x".repeat(1000)],"warning_observation":"partial"}),
         cleanup: CleanupState::Settled,
@@ -1671,6 +1760,7 @@ fn finish_before_launch(store: &mut SqliteStore, job: &crate::storage::service::
         .service_finish(
             job,
             &Candidate {
+                facts: Default::default(),
                 state: TerminalState::Failed,
                 details: json!({"error":"fixture"}),
                 cleanup: CleanupState::Settled,
@@ -1899,6 +1989,7 @@ fn uncertain_materialization_is_quarantined_until_explicit_operator_settlement()
     store.workspace_mark_materialization(&job).unwrap();
     let directory = plan.materialize(&job.session_id, None).unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({"error":"fixture"}),
         cleanup: CleanupState::Uncertain,
@@ -2267,6 +2358,7 @@ fn finish_bound_with(
         .service_event(&job, "run.session", b"{}", Some(&session), 8)
         .unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({"error": "cli_execution_failed"}),
         cleanup,
@@ -2354,6 +2446,7 @@ fn the_started_process_is_recorded_once_and_listed_with_the_quarantine() {
         ));
     }
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Cancelled,
         details: json!({}),
         cleanup: CleanupState::Uncertain,

@@ -221,6 +221,16 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
         "$CLAUDE_CONFIG_DIR/projects/fixture/${sid}.jsonl",
         "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"${sid}\",\"result\":\"claude fixture\",\"permission_denials\":[]}",
     );
+    cli_fixture(
+        &temp.path().join("fake-native"),
+        example_profile("claude")["version"]["expected_stdout"]
+            .as_str()
+            .unwrap(),
+        ID,
+        "$CLAUDE_CONFIG_DIR/projects/fixture/${sid}.jsonl",
+        r#"{"type":"result","subtype":"success","is_error":false,"session_id":"${sid}","result":"not the structured answer","structured_output":{"label":"ok"},"permission_denials":[{"tool_name":"Write"}]}"#,
+    );
+    let native_schema = json!({"type":"object","properties":{"label":{"type":"string","enum":["ok"]}},"required":["label"],"additionalProperties":false});
     let secret = temp.path().join("secret");
     std::fs::write(&secret, "07".repeat(32)).unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -253,14 +263,15 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
         "access":{"max_request_bytes":8192,"max_skill_bytes":1024,"max_identifier_bytes":128},
         "run":{"max_outstanding":8,"max_workers":2,"database_queue":16,"event_buffer":16,"max_events_per_run":32,"max_event_bytes":2048,"max_result_bytes":4096,"max_page_size":16,"run_timeout_ms":10000,"cleanup_grace_ms":3000,"poll_interval_ms":5},
         "transport":{"max_request_bytes":16384,"max_response_bytes":1048576,"max_header_bytes":8192,"max_inflight":16,"max_connections":16,"connection_idle_timeout_ms":4000,"connection_max_lifetime_ms":30000,"requests_per_second":1000,"burst":1000,"request_timeout_ms":2000,"shutdown_grace_ms":4000,"max_mcp_sessions":4,"mcp_session_idle_ms":60000},
-        "clients":[{"credential_id":"full","generation":"v1","secret_file":"secret","owner_id":"owner","client_id":"client","scopes":["run_start","run_read","run_cancel","session_read"],"profiles":["codex","claude"]}],
+        "clients":[{"credential_id":"full","generation":"v1","secret_file":"secret","owner_id":"owner","client_id":"client","scopes":["run_start","run_read","run_cancel","session_read"],"profiles":["codex","claude","native"]}],
         "workspaces":{"ownership_directory":"owner","entries":[
             {"id":"a","revision":"v1","access":"exclusive","location":{"kind":"existing","path":"a"}},
             {"id":"b","revision":"v1","access":"exclusive","location":{"kind":"existing","path":"b"}}
         ]},
         "profiles":[
             {"profile_id":"codex","revision":"v1","workspaces":["a"],"max_input_bytes":4096,"cli":cli("codex","fake-codex")},
-            {"profile_id":"claude","revision":"v1","workspaces":["b"],"max_input_bytes":4096,"cli":cli("claude","fake-claude")}
+            {"profile_id":"claude","revision":"v1","workspaces":["b"],"max_input_bytes":4096,"cli":cli("claude","fake-claude")},
+            {"profile_id":"native","revision":"native_1","workspaces":["b"],"max_input_bytes":4096,"cli":cli("claude","fake-native"),"native_result_schema":native_schema}
         ]
     });
     let config = temp.path().join("config.json");
@@ -437,6 +448,19 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
             assert_eq!(state, expected, "{profile} {turn}: {receipt}");
             let calls_now = std::fs::read(&calls).unwrap().len();
             if turn == "vanished" {
+                let evidence = mcp(
+                    &client,
+                    &url,
+                    &bearer,
+                    "runs_evidence",
+                    json!({"run_id":run}),
+                )
+                .await;
+                assert_eq!(evidence["evidence"]["dispatch"], "proven_unstarted");
+                assert_eq!(
+                    evidence["evidence"]["error"]["code"],
+                    "native_session_missing"
+                );
                 assert_eq!(
                     calls_now, before,
                     "{profile}: CLI started for a missing session"
@@ -463,6 +487,87 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
             }
         }
     }
+    let modes = mcp(&client, &url, &bearer, "agents_capabilities", json!({})).await;
+    assert!(
+        modes["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["profile_id"] == "native" && p["native_output"] == "required")
+    );
+    let mut body = json!({"profile_id":"native","workspace_id":"b","idempotency_key":"native-key","input":{"request":"fixture"},"result_schema":native_schema});
+    rest_start(&client, &url, &bearer, &body, 400).await;
+    body["native_output"] = json!(true);
+    let mut wrong = body.clone();
+    wrong["result_schema"] = json!({"type":"object"});
+    rest_start(&client, &url, &bearer, &wrong, 400).await;
+    assert!(!temp.path().join("fake-native.calls").exists());
+    for turn in 0..2 {
+        body["idempotency_key"] = json!(format!("native-{turn}"));
+        let receipt = rest_start(&client, &url, &bearer, &body, 202).await;
+        let run = receipt["run_id"].as_str().unwrap();
+        wait_success(&client, &url, &bearer, run, "native").await;
+        let replay = mcp(&client, &url, &bearer, "agents_start", body.clone()).await;
+        assert_eq!(replay["run_id"], run);
+        assert_eq!(replay["replay"], true);
+        let evidence = mcp(
+            &client,
+            &url,
+            &bearer,
+            "runs_evidence",
+            json!({"run_id":run}),
+        )
+        .await;
+        assert_eq!(evidence["evidence"]["validation_passed"], true);
+        assert_eq!(evidence["evidence"]["warning_count"], 1);
+        let result = mcp(&client, &url, &bearer, "runs_result", json!({"run_id":run})).await;
+        let payload: Value = serde_json::from_str(result["data"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["details"]["outcome"]["output"], r#"{"label":"ok"}"#);
+        assert_eq!(
+            payload["details"]["warnings"][0]["code"],
+            "permission_denied"
+        );
+        body["session"] = json!({"mode":"resume","session_id":receipt["session_id"]});
+    }
+    assert_eq!(
+        std::fs::read(temp.path().join("fake-native.calls")).unwrap(),
+        b"xx"
+    );
+    // An executable replaced after startup must fail preflight without sending any input.
+    std::fs::rename(
+        temp.path().join("fake-native"),
+        temp.path().join("parked-native"),
+    )
+    .unwrap();
+    body["idempotency_key"] = json!("changed-binary");
+    body["session"] = json!({"mode":"new"});
+    let rejected = rest_start(&client, &url, &bearer, &body, 202).await;
+    let args = json!({"run_id":rejected["run_id"]});
+    let view = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let view = mcp(&client, &url, &bearer, "runs_evidence", args.clone()).await;
+            if view["availability"] == "available" {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view["evidence"]["phase"], "preflight");
+    assert_eq!(
+        view["evidence"]["error"],
+        json!({"category":"compatibility","code":"executable_changed"})
+    );
+    assert_eq!(view["evidence"]["dispatch"], "proven_unstarted");
+    let legacy = mcp(&client, &url, &bearer, "runs_result", args).await;
+    assert!(
+        legacy["data"]
+            .as_str()
+            .unwrap()
+            .contains("backend_compatibility_unavailable")
+    );
+    assert!(!view.to_string().contains("fake-native"));
     // SAFETY: The PID belongs to the child spawned by this test and SIGTERM requests its graceful shutdown.
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
     let status = tokio::time::timeout(Duration::from_secs(5), async {

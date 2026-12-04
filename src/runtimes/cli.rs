@@ -201,6 +201,7 @@ pub struct CliBackend {
     new_args: Vec<OsString>,
     resume_args: Vec<OsString>,
     version_args: Vec<OsString>,
+    native_result_schema: Option<Value>,
     /// `None` only when the validated profile set `accept_any`.
     expected_version: Option<String>,
     forbidden_workspace_entries: Vec<OsString>,
@@ -340,6 +341,7 @@ impl CliBackend {
             program,
             program_identity: Some(program_identity),
             helper_program: Some(helper_program),
+            native_result_schema: None,
             helper_identity: Some(helper_identity),
             state_realm,
             state_directory: Some(state_directory),
@@ -371,6 +373,38 @@ impl CliBackend {
                 pipe_grace: Duration::from_millis(settings.pipe_grace_ms),
             },
         })
+    }
+
+    /// Only an operator-provided schema can become a process argument. Never forward request JSON.
+    pub(crate) fn enable_native_schema(&mut self, schema: Value) -> Result<(), &'static str> {
+        let compatible = |args: &[OsString]| {
+            args.iter().any(|a| a == "-p" || a == "--print")
+                && args
+                    .windows(2)
+                    .any(|a| a[0] == "--output-format" && a[1] == "json")
+                && !args
+                    .iter()
+                    .any(|a| a == "--" || a.to_string_lossy().starts_with("--json-schema"))
+        };
+        if self.kind != CliKind::Claude
+            || self.expected_version.is_none()
+            || !compatible(&self.new_args)
+            || !compatible(&self.resume_args)
+            || schema.get("type").and_then(Value::as_str) != Some("object")
+            || !crate::validation::valid_schema(&schema)
+        {
+            return Err("unsupported native result schema");
+        }
+        let encoded = OsString::from(schema.to_string());
+        if encoded.len() > self.limits.max_spec_bytes {
+            return Err("native schema too large");
+        }
+        for args in [&mut self.new_args, &mut self.resume_args] {
+            args.extend([OsString::from("--json-schema"), encoded.clone()]);
+        }
+        self.limits.max_args += 2;
+        self.native_result_schema = Some(schema);
+        Ok(())
     }
 
     /// Returns the minimum time needed for bounded process cleanup.
@@ -1156,7 +1190,9 @@ impl CliBackend {
         }
         let decoded = match self.kind {
             CliKind::Codex => decode_codex(&report.stdout.bytes),
-            CliKind::Claude => decode_claude(&report.stdout.bytes),
+            CliKind::Claude => {
+                decode_claude(&report.stdout.bytes, self.native_result_schema.is_some())
+            }
             CliKind::OpenCode => decode_opencode(&report.stdout.bytes),
         };
         let decoded = match decoded {
@@ -1220,6 +1256,9 @@ impl ExecutionBackend for CliBackend {
     fn requires_workspace(&self) -> bool {
         true
     }
+    fn native_result_schema(&self) -> Option<&Value> {
+        self.native_result_schema.as_ref()
+    }
     fn minimum_events(&self) -> usize {
         6
     }
@@ -1231,10 +1270,12 @@ impl ExecutionBackend for CliBackend {
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + 'a>> {
         Box::pin(async move {
-            self.probe(cancellation)
-                .await
-                .map(|_| ())
-                .map_err(|_| BackendError::InvalidRequest)
+            self.probe(cancellation).await.map(|_| ()).map_err(|code| {
+                BackendError::ExecutionFailed {
+                    code: code.into(),
+                    message: "CLI preflight failed".into(),
+                }
+            })
         })
     }
     fn execute<'a>(
@@ -1770,7 +1811,7 @@ fn decode_codex(bytes: &[u8]) -> Result<Decoded, &'static str> {
     })
 }
 
-fn decode_claude(bytes: &[u8]) -> Result<Decoded, &'static str> {
+fn decode_claude(bytes: &[u8], native: bool) -> Result<Decoded, &'static str> {
     let value = crate::validation::parse_unique_json(bytes).map_err(|_| "invalid_cli_output")?;
     if value.get("type").and_then(Value::as_str) != Some("result")
         || value.get("subtype").and_then(Value::as_str) != Some("success")
@@ -1784,11 +1825,19 @@ fn decode_claude(bytes: &[u8]) -> Result<Decoded, &'static str> {
         .filter(|id| valid_uuid(id))
         .ok_or("incomplete_result")?
         .to_owned();
-    let output = value
-        .get("result")
-        .and_then(Value::as_str)
-        .ok_or("incomplete_result")?
-        .to_owned();
+    let output = if native {
+        value
+            .get("structured_output")
+            .filter(|v| v.is_object())
+            .ok_or("incomplete_result")?
+            .to_string()
+    } else {
+        value
+            .get("result")
+            .and_then(Value::as_str)
+            .ok_or("incomplete_result")?
+            .to_owned()
+    };
     let warnings = if value
         .get("permission_denials")
         .and_then(Value::as_array)
@@ -1923,6 +1972,7 @@ mod tests {
             program,
             program_identity: None,
             helper_program: None,
+            native_result_schema: None,
             helper_identity: None,
             state_realm: format!("{}:fixture", kind.runtime()),
             state_directory: None,
@@ -2051,8 +2101,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_matrix_rejects_empty_output_and_does_not_retry_denied_processes() {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
+            for response in [
+                "exit 0",
+                "echo 'authentication required' >&2; exit 1",
+                "printf 'not-json'",
+                "exec /bin/sleep 3",
+            ] {
+                let (temp, mut backend) = fixture(kind, true);
+                let script = std::fs::read_to_string(&backend.program).unwrap();
+                let (preamble, _) = script.split_once("cat <<RESULT").unwrap();
+                std::fs::write(
+                    &backend.program,
+                    format!(
+                        "{preamble}printf x >> '{}/calls'\n{response}\n",
+                        temp.path().display()
+                    ),
+                )
+                .unwrap();
+                backend.limits.timeout = Duration::from_millis(500);
+                let result = backend
+                    .execute(
+                        request(temp.path().into()),
+                        Arc::new(|_| Ok(())),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(
+                    matches!(result.outcome, ExecutionOutcome::Failed(_)),
+                    "{kind:?}: {response}"
+                );
+                assert_eq!(result.dispatch, DispatchStatus::StartedOrUnknown);
+                assert_eq!(result.session_disposition, SessionDisposition::Uncertain);
+                assert_eq!(std::fs::read(temp.path().join("calls")).unwrap(), b"x");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn oversized_prompt_is_proven_unstarted_for_new_and_resume() {
-        for kind in [CliKind::Codex, CliKind::Claude] {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
             let (temp, mut backend) = fixture(kind, true);
             backend.limits.max_stdin_bytes = 5;
             let sink: EventSink = Arc::new(|_| Ok(()));
@@ -2111,7 +2200,7 @@ mod tests {
 
     #[tokio::test]
     async fn unverified_version_never_receives_the_prompt() {
-        for kind in [CliKind::Codex, CliKind::Claude] {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
             let (temp, backend) = fixture(kind, false);
             let sink: EventSink = Arc::new(|_| Ok(()));
             let result = backend
@@ -2666,6 +2755,31 @@ mod tests {
     }
 
     #[test]
+    fn native_schema_requires_a_pinned_claude_json_profile() {
+        let schema = serde_json::json!({"type":"object"});
+        for kind in [CliKind::Codex, CliKind::OpenCode, CliKind::Claude] {
+            let (_temp, mut backend) = fixture(kind, true);
+            if kind == CliKind::Claude {
+                backend.expected_version = None;
+            }
+            assert!(backend.enable_native_schema(schema.clone()).is_err());
+            assert!(backend.native_result_schema().is_none());
+        }
+        let (_temp, mut backend) = fixture(CliKind::Claude, true);
+        assert!(
+            backend
+                .enable_native_schema(serde_json::json!({"type":"string"}))
+                .is_err()
+        );
+        backend.enable_native_schema(schema.clone()).unwrap();
+        for args in [&backend.new_args, &backend.resume_args] {
+            assert_eq!(args[args.len() - 2], "--json-schema");
+            assert_eq!(args.last().unwrap().to_str().unwrap(), schema.to_string());
+        }
+        assert!(backend.enable_native_schema(schema).is_err());
+    }
+
+    #[test]
     fn decoders_reject_missing_terminals_and_preserve_observed_warnings() {
         let incomplete = format!(
             "{{\"type\":\"thread.started\",\"thread_id\":\"{ID}\"}}\n{{\"type\":\"turn.started\"}}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"done\"}}}}\n"
@@ -2696,15 +2810,47 @@ mod tests {
             "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"{ID}\",\"result\":\"done\",\"permission_denials\":[{{\"tool_name\":\"Write\"}}]}}"
         );
         assert_eq!(
-            decode_claude(claude.as_bytes()).unwrap().warnings[0].code,
+            decode_claude(claude.as_bytes(), false).unwrap().warnings[0].code,
             "permission_denied"
         );
         assert_eq!(
             observed_warnings(CliKind::Claude, claude.as_bytes())[0].code,
             "permission_denied"
         );
-        assert!(decode_claude(br#"{"type":"result","type":"result"}"#).is_err());
-        assert!(decode_claude(br#"{"type":"result","subtype":"error","is_error":true}"#).is_err());
+        assert!(decode_claude(br#"{"type":"result","type":"result"}"#, false).is_err());
+        assert!(
+            decode_claude(
+                br#"{"type":"result","subtype":"error","is_error":true}"#,
+                false
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            decode_claude(claude.as_bytes(), true),
+            Err("incomplete_result")
+        ));
+        let mut native: Value = serde_json::from_str(&claude).unwrap();
+        native["structured_output"] = serde_json::json!({"message":"ok"});
+        let bytes = native.to_string();
+        let decoded = decode_claude(bytes.as_bytes(), true).unwrap();
+        assert_eq!(decoded.output, r#"{"message":"ok"}"#);
+        assert_eq!(decoded.native_id, ID);
+        assert_eq!(decoded.warnings[0].code, "permission_denied");
+        assert_eq!(
+            decode_claude(bytes.as_bytes(), false).unwrap().output,
+            "done"
+        );
+        native["structured_output"] = Value::Null;
+        assert!(decode_claude(native.to_string().as_bytes(), true).is_err());
+        assert!(
+            decode_claude(
+                bytes
+                    .replace("\"message\":", "\"message\":0,\"message\":")
+                    .as_bytes(),
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]

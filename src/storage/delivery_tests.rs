@@ -111,6 +111,7 @@ fn fixture_in_with_retention(
         .service_finish(
             &job,
             &Candidate {
+                facts: Default::default(),
                 state: TerminalState::Succeeded,
                 details: json!({}),
                 cleanup: CleanupState::Settled,
