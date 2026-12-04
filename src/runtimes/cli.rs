@@ -499,18 +499,21 @@ impl CliBackend {
 
     /// Checks the pinned state, programs and version before any launch.
     /// Returns the observed version only when the profile accepts any version.
-    async fn probe(&self, cancellation: CancellationToken) -> Result<Option<String>, BackendError> {
+    pub(crate) async fn probe(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<Option<String>, &'static str> {
         if let Some(state) = self.state_directory.clone() {
             let unchanged = tokio::select! {
                 _ = cancellation.cancelled() => false,
                 result = tokio::task::spawn_blocking(move || state.unchanged()) => result.unwrap_or(false),
             };
             if !unchanged {
-                return Err(BackendError::InvalidRequest);
+                return Err("state_directory_changed");
             }
         }
         if !self.program_unchanged(cancellation.clone()).await {
-            return Err(BackendError::InvalidRequest);
+            return Err("executable_changed");
         }
         if let Some(helper) = &self.helper_program {
             let mut spec = self.spec(Vec::new(), None, vec![], self.limits);
@@ -518,17 +521,23 @@ impl CliBackend {
             spec.args = vec!["--version".into()];
             let report = ProcessSupervisor::run(spec, cancellation.clone())
                 .await
-                .map_err(|_| BackendError::InvalidRequest)?;
+                .map_err(|_| "helper_probe_failed")?;
+            if report.reason == StopReason::Deadline {
+                return Err("helper_probe_timeout");
+            }
             if report.reason != StopReason::Exited
                 || !report.direct_io_settled()
                 || report.input != InputCompletion::Complete
                 || !report.exit.is_some_and(|exit| exit.code == Some(0))
-                || std::str::from_utf8(&report.stdout.bytes)
-                    .ok()
-                    .map(str::trim)
-                    != Some(HELPER_VERSION)
             {
-                return Err(BackendError::InvalidRequest);
+                return Err("helper_probe_failed");
+            }
+            if std::str::from_utf8(&report.stdout.bytes)
+                .ok()
+                .map(str::trim)
+                != Some(HELPER_VERSION)
+            {
+                return Err("helper_version_mismatch");
             }
         }
         let report = ProcessSupervisor::run(
@@ -536,7 +545,7 @@ impl CliBackend {
             cancellation.clone(),
         )
         .await
-        .map_err(|_| BackendError::InvalidRequest)?;
+        .map_err(|_| "cli_probe_failed")?;
         let observed = std::str::from_utf8(&report.stdout.bytes)
             .ok()
             .map(str::trim)
@@ -551,14 +560,21 @@ impl CliBackend {
             }
             (_, None) => false,
         };
-        if !self.program_unchanged(cancellation).await
-            || report.reason != StopReason::Exited
+        if !self.program_unchanged(cancellation).await {
+            return Err("executable_changed");
+        }
+        if report.reason == StopReason::Deadline {
+            return Err("cli_probe_timeout");
+        }
+        if report.reason != StopReason::Exited
             || !report.direct_io_settled()
             || report.input != InputCompletion::Complete
             || !report.exit.is_some_and(|exit| exit.code == Some(0))
-            || !accepted
         {
-            return Err(BackendError::InvalidRequest);
+            return Err("cli_probe_failed");
+        }
+        if !accepted {
+            return Err("cli_version_mismatch");
         }
         Ok(observed
             .filter(|_| self.expected_version.is_none())
@@ -1214,7 +1230,12 @@ impl ExecutionBackend for CliBackend {
         &'a self,
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + 'a>> {
-        Box::pin(async move { self.probe(cancellation).await.map(|_| ()) })
+        Box::pin(async move {
+            self.probe(cancellation)
+                .await
+                .map(|_| ())
+                .map_err(|_| BackendError::InvalidRequest)
+        })
     }
     fn execute<'a>(
         &'a self,

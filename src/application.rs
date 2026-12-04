@@ -63,7 +63,7 @@ pub struct RunLimits {
 }
 
 impl RunLimits {
-    fn validate(&self) -> Result<(), ServiceError> {
+    pub(crate) fn validate(&self) -> Result<(), ServiceError> {
         if self.max_outstanding == 0
             || self.max_workers == 0
             || self.database_queue == 0

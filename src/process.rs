@@ -2,6 +2,13 @@
 
 #[cfg(target_os = "linux")]
 mod identity;
+#[cfg(target_os = "linux")]
+pub(crate) use identity::diagnose_supervision;
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn diagnose_supervision() -> Result<(), &'static str> {
+    Err("unsupported_platform")
+}
 
 #[cfg(target_os = "linux")]
 use std::process::Stdio;

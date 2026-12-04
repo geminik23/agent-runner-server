@@ -17,7 +17,8 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 ## Requirements and current limits
 
 - Rust 2024 edition toolchain. The pinned dependency set is in `Cargo.lock`.
-- CLI backends require Linux. The shipped profiles were validated on WSL2 x86_64; other Linux environments need their own validated profile.
+- CLI backends currently require Linux with `pidfd_open`, `waitid(P_PIDFD)` and `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9 or a backport). The host security policy must allow these operations. A running daemon or a successful dummy run does not establish CLI compatibility: the supervisor checks group signaling before allowing execution, including version probes.
+- The validated CLI examples target WSL2 x86_64. [claude-linux.json](examples/cli-profiles/claude-linux.json) is a starting point for other x86_64 Linux hosts, not a validated deployment. It keeps the Claude version pin and tool restrictions but drops the WSL2 release-name check. Register it under a separate profile ID and revision. Changing the profile or relaxing the CLI version check cannot supply a missing kernel feature.
 - The CLI must already be authenticated; the server does not log in for you. Shipped CLI profiles are restricted to read-only analysis, not code modification.
 - The server listens on loopback only and authenticates trusted clients with locally provisioned bearer secrets. Remote access and OAuth are not supported. CLIs run as the daemon's OS user; workspace reservations are not an OS sandbox or isolation between untrusted users.
 - Prompts, skills and results are stored in SQLite in plaintext. Protect the database and its backups; model usage costs and data transmission follow the CLI/provider configuration.
@@ -133,6 +134,30 @@ Things to know:
 - Before a resume, the server checks that the native session still exists and rejects a missing one with `native_session_missing`. Using or deleting server-managed sessions from another terminal or tool is not coordinated and is unsupported.
 - OpenCode runs a private server per run (`--standalone`) with a dedicated configuration directory. The profile disables project and personal CLI configuration, but OpenCode still reads `~/.agents` if it exists; keep that folder off the account that runs the daemon.
 
+## Check a local configuration
+
+Run `doctor` as the daemon's OS user, with the same environment and trusted configuration. It does not bind the listener, open the run database, claim workspace ownership or create a session.
+
+```sh
+agent-runner-server --config config.json doctor
+agent-runner-server --config config.json doctor --profile codex --json
+agent-runner-server --config config.json doctor --profile codex --probe
+```
+
+The default checks validate shared settings, secret files and the selected profiles. For CLI profiles, the supervisor checks basic and process-group signaling against its own child before `exec`. It does not run the configured helper or CLI. A dummy-only selection skips that check. `--profile` limits installation checks, not shared JSON, registration or workspace validation. A passing selection does not make a different broken profile startable.
+
+`--probe` additionally runs the trusted helper and CLI version checks under the configured process limits. Only `version.args: ["--version"]` is accepted by this diagnostic. It sends no prompt. A version match does not verify login, model access, database ownership or a future launch. A third-party executable can have its own side effects.
+
+Exit status is 0 when the requested checks pass and 1 for failure, an unknown required check or invalid arguments. `--json` returns `ok`, `os`, `architecture` and `checks`; each check has a `check` name, `status` and optional `profile` and `reason`. `skipped` and `not_applicable` are not proof of a successful check. The report omits secrets, paths and raw program output.
+
+| Reason | What to check |
+|---|---|
+| `invalid_json:line:column` or `invalid_field:line:column` | JSON syntax, duplicate keys, or a field that does not match the configuration schema |
+| `group_flag_rejected` | The basic signal check passed but the group flag returned `EINVAL`. Check kernel support and host policy; the runner does not fall back to numeric group IDs. |
+| `pidfd_signal_denied` or `group_signal_denied` | Host permissions or syscall policy, not necessarily a kernel version issue |
+| `helper_version_mismatch` or `cli_version_mismatch` | Installed binaries versus the server build and the profile's pinned CLI output |
+| `cli_version_unpinned` | The probe accepted a version without establishing compatibility |
+
 ## Failures, cancellation and quarantine
 
 An unsuccessful run may leave its session or workspace reserved until an operator confirms it is safe to reuse. Run records survive daemon restarts, but an interrupted CLI run is not automatically resumed or retried. CLI-wide blocks below apply only to runs of the same CLI using the same native state directory.
@@ -145,7 +170,9 @@ An unsuccessful run may leave its session or workspace reserved until an operato
 | A new session starts but its native ID is never recorded | All runs using that native state directory |
 | Workspace preparation leaves uncertain state before the CLI starts | That workspace and session |
 
-The daemon never releases these reservations by itself. Stop the daemon and use the maintenance commands with the same configuration:
+Cancellation does not undo external changes. If a run is interrupted, check for effects before deciding whether to submit a new run. Replaying the original request with the same key retrieves the original receipt, not a new attempt.
+
+The daemon never releases these quarantine reservations by itself. Stop the daemon and use the maintenance commands with the same configuration:
 
 ```sh
 target/release/agent-runner-server --config config.json quarantine list

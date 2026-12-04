@@ -26,6 +26,198 @@ fn secret(path: &Path) {
     }
 }
 
+fn doctor(dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_agent-runner-server"))
+        .env_clear()
+        .env("HOME", dir)
+        .env("PATH", "/usr/bin:/bin")
+        .arg("--config")
+        .arg(dir.join("config.json"))
+        .arg("doctor")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn check_report(dir: &Path, args: &[&str], ok: bool) -> Value {
+    let output = doctor(dir, args);
+    assert_eq!(
+        output.status.code(),
+        Some(if ok { 0 } else { 1 }),
+        "{output:?}"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !text.contains("PRIVATE")
+            && !text.contains(&"07".repeat(32))
+            && !text.contains(dir.to_str().unwrap())
+    );
+    let report: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["ok"], ok);
+    report
+}
+
+#[test]
+fn doctor_redacts_configuration_errors_and_skips_supervision_for_dummy() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("config.json");
+    secret(&root.join("secret"));
+    let mut config = settings(48001);
+    write_config(&file, &config);
+    let report = check_report(root, &["--json", "--probe"], true);
+    assert_eq!(report["checks"][1]["status"], "not_applicable");
+    let human = doctor(root, &[]);
+    assert!(
+        human.status.success()
+            && String::from_utf8(human.stdout)
+                .unwrap()
+                .contains("[profile] profile: ok")
+    );
+    let missing = check_report(root, &["--json", "--profile", "PRIVATE"], false);
+    assert_eq!(missing["checks"][1]["reason"], "profile_not_found");
+    for args in [
+        &["--json", "--json"][..],
+        &["--profile"],
+        &["--probe", "--bad"],
+    ] {
+        assert!(!doctor(root, args).status.success());
+    }
+    config["clients"][0]["PRIVATE"] = json!("PRIVATE");
+    write_config(&file, &config);
+    let bad = check_report(root, &["--json"], false);
+    assert!(
+        bad["checks"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid_field:")
+    );
+    for text in ["{\"PRIVATE\":", "{\"PRIVATE\":1,\"PRIVATE\":2}"] {
+        fs::write(&file, text).unwrap();
+        let bad = check_report(root, &["--json"], false);
+        assert!(
+            bad["checks"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid_json:")
+        );
+    }
+    write_config(&file, &settings(48001));
+    fs::write(root.join("secret"), "PRIVATE").unwrap();
+    assert_eq!(
+        check_report(root, &["--json"], false)["checks"][0]["reason"],
+        "secret_encoding"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("secret"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            check_report(root, &["--json"], false)["checks"][0]["reason"],
+            "secret_permissions"
+        );
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn doctor_isolates_profiles_and_runs_only_requested_version_checks() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let file = root.join("config.json");
+    secret(&root.join("secret"));
+    for name in ["work", "owner", ".claude"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let install = |name: &str, script: &str| {
+        fs::write(
+            root.join(name),
+            format!(
+                "#!/bin/sh\necho PRIVATE >&2\necho called >> \"$HOME/{name}.calls\"\n{script}\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    install("helper", "echo PRIVATE");
+    install(
+        "agent",
+        "test \"$1\" = --version && echo '2.1.286 (Claude Code)'",
+    );
+    let mut cli: Value =
+        serde_json::from_str(include_str!("../examples/cli-profiles/claude-linux.json")).unwrap();
+    cli["program"] = json!("agent");
+    cli["helper_program"] = json!("helper");
+    let mut config = settings(48001);
+    config["workspaces"] = json!({"ownership_directory":"owner","entries":[{"id":"workspace","revision":"v1","access":"exclusive","location":{"kind":"existing","path":"work"}}]});
+    config["run"]["cleanup_grace_ms"] = json!(6000);
+    config["profiles"].as_array_mut().unwrap().push(json!({"profile_id":"cli","revision":"linux_v1","workspaces":["workspace"],"max_input_bytes":4096,"cli":cli}));
+    write_config(&file, &config);
+    let report = check_report(root, &["--json"], true);
+    assert_eq!(report["checks"][1]["status"], "ok");
+    assert_eq!(report["checks"][5]["status"], "skipped");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 7);
+    let probe = || check_report(root, &["--profile", "cli", "--probe", "--json"], false);
+    assert_eq!(probe()["checks"][3]["reason"], "helper_version_mismatch");
+    assert!(!root.join("agent.calls").exists());
+    config["run"]["cleanup_grace_ms"] = json!(5000);
+    write_config(&file, &config);
+    assert_eq!(probe()["checks"][2]["reason"], "cleanup_grace_too_short");
+    config["run"]["cleanup_grace_ms"] = json!(6000);
+    if std::os::unix::fs::MetadataExt::uid(&fs::metadata(root).unwrap()) != 0 {
+        fs::set_permissions(root.join("work"), fs::Permissions::from_mode(0o000)).unwrap();
+        write_config(&file, &config);
+        assert_eq!(probe()["checks"][2]["reason"], "workspace_access_denied");
+        fs::set_permissions(root.join("work"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    config["profiles"][1]["cli"]["helper_program"] =
+        json!(env!("CARGO_BIN_EXE_agent-runner-cli-helper"));
+    write_config(&file, &config);
+    let report = check_report(root, &["--probe", "--json", "--profile", "cli"], true);
+    assert_eq!(report["checks"][3]["status"], "ok");
+    assert_eq!(
+        fs::read_to_string(root.join("agent.calls")).unwrap(),
+        "called\n"
+    );
+    config["profiles"][1]["cli"]["version"]["args"] = json!(["-p", "PRIVATE"]);
+    write_config(&file, &config);
+    assert_eq!(probe()["checks"][3]["reason"], "unsupported_probe_args");
+    assert_eq!(
+        fs::read_to_string(root.join("agent.calls")).unwrap(),
+        "called\n"
+    );
+    config["profiles"][1]["cli"]["version"]["args"] = json!(["--version"]);
+    config["profiles"][1]["cli"]["version"]["expected_stdout"] = json!("PRIVATE");
+    write_config(&file, &config);
+    assert_eq!(probe()["checks"][3]["reason"], "cli_version_mismatch");
+    install("agent", "touch \"$HOME/agent\"; echo PRIVATE");
+    assert_eq!(probe()["checks"][3]["reason"], "executable_changed");
+    install("agent", "exec sleep 5");
+    config["profiles"][1]["cli"]["preflight_timeout_ms"] = json!(300);
+    config["profiles"][1]["cli"]["signal_grace_ms"] = json!(50);
+    write_config(&file, &config);
+    assert_eq!(probe()["checks"][3]["reason"], "cli_probe_timeout");
+    config["profiles"][1]["cli"]["program"] = json!("PRIVATE");
+    write_config(&file, &config);
+    assert_eq!(probe()["checks"][2]["reason"], "invalid CLI executable");
+    config["profiles"][1]["cli"]["platform"]["kernel_release_contains"] =
+        json!(["unlikely-PRIVATE"]);
+    write_config(&file, &config);
+    let mixed = check_report(root, &["--json"], false);
+    assert_eq!(mixed["checks"][2]["status"], "ok");
+    assert_eq!(mixed["checks"][4]["reason"], "unsupported CLI environment");
+    check_report(root, &["--json", "--profile", "profile"], true);
+    assert!(PreparedServer::load(&file).is_err());
+    assert!(!root.join("runs.sqlite").exists());
+    for name in ["owner", ".claude", "work"] {
+        assert_eq!(fs::read_dir(root.join(name)).unwrap().count(), 0);
+    }
+}
+
 #[test]
 fn trusted_configuration_rejects_invalid_limits_unknown_fields_and_public_binding() {
     let temp = tempdir().unwrap();
