@@ -2754,6 +2754,77 @@ mod tests {
         ));
     }
 
+    /// Uses an empty directory and a new native session, never a retained daemon database.
+    #[tokio::test]
+    #[ignore = "sends two Claude provider requests and creates native session history"]
+    async fn live_claude_native_output_and_resume() {
+        let mut settings = example(CliKind::Claude);
+        settings.program = std::env::var_os("AGENT_RUNNER_LIVE_CLAUDE")
+            .expect("explicit Claude binary")
+            .into();
+        settings.helper_program = std::env::var_os("AGENT_RUNNER_LIVE_HELPER")
+            .expect("explicit helper binary")
+            .into();
+        settings.version.expected_stdout = Some(
+            std::env::var("AGENT_RUNNER_LIVE_CLAUDE_VERSION").expect("exact Claude version output"),
+        );
+        let mut backend = CliBackend::new(settings).expect("trusted Claude profile");
+        let schema = serde_json::json!({"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false});
+        backend.enable_native_schema(schema.clone()).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut run = request(work.path().into());
+        let label = fresh_native_id(CliKind::Claude).unwrap();
+        let mut first = None;
+        for (turn, prompt) in [
+            (
+                "new",
+                format!(
+                    "Remember the synthetic label {label}. Return it exactly in the structured output field label. Do not access files or use external tools."
+                ),
+            ),
+            (
+                "resume",
+                String::from(
+                    "Return the exact synthetic label from my previous message in the structured output field label. Do not access files or use external tools.",
+                ),
+            ),
+        ] {
+            run.run_id = format!("native-{turn}");
+            run.attempt_id = format!("attempt-{turn}");
+            run.prompt = prompt;
+            let start = std::time::Instant::now();
+            let result = backend
+                .execute(run.clone(), Arc::new(|_| Ok(())), CancellationToken::new())
+                .await;
+            println!(
+                "{turn}: elapsed={:?}, cleanup={:?}, warnings={} ({:?})",
+                start.elapsed(),
+                result.cleanup,
+                result.warnings.len(),
+                result.warning_observation
+            );
+            let output = match result.outcome {
+                ExecutionOutcome::Succeeded { output } => output,
+                ExecutionOutcome::Failed(BackendError::ExecutionFailed { code, .. }) => {
+                    panic!("{turn}: {code}")
+                }
+                _ => panic!("{turn}: no completed result"),
+            };
+            assert_eq!(result.cleanup, CleanupState::Settled);
+            assert_eq!(result.session_disposition, SessionDisposition::Reusable);
+            let session = result.session.expect("native session");
+            assert!(valid_uuid(&session.native_id));
+            if let Some(previous) = &first {
+                assert!(previous == &session, "resume changed native session");
+            }
+            let value = crate::validation::parse_unique_json(output.as_bytes()).unwrap();
+            assert!(crate::validation::matches_schema(&schema, &value));
+            assert!(value["label"] == label, "{turn}: label mismatch");
+            first = Some(session.clone());
+            run.session = SessionRequest::Resume(session);
+        }
+    }
+
     #[test]
     fn native_schema_requires_a_pinned_claude_json_profile() {
         let schema = serde_json::json!({"type":"object"});

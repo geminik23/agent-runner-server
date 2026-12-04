@@ -263,7 +263,7 @@ For a profile named `claude-json` configured with the schema below, submit:
 }
 ```
 
-A `required` profile needs both `native_output: true` and the same schema. An `unavailable` profile rejects native requests. The runner reads `structured_output`, validates it again and returns the JSON as the existing output string. Missing structured output fails without falling back to text. This path has been tested with fixtures, not certified against a live Claude model.
+A `required` profile needs both `native_output: true` and the same schema. An `unavailable` profile rejects native requests. The runner reads `structured_output`, validates it again and returns the JSON as the existing output string. Missing structured output fails without falling back to text. The adapter and helper were tested with live Claude Code 2.1.339 on WSL2 x86_64 for a new session and an explicit resume with a simple object schema. Daemon REST/MCP native-mode tests use fixtures. This does not establish native support for the older version pinned in the shipped example.
 
 ## Testing
 
@@ -271,7 +271,15 @@ A `required` profile needs both `native_output: true` and the same schema. An `u
 cargo test --locked --all-targets
 ```
 
-The default suite needs no CLI or credentials. Tests that call real CLIs are `#[ignore]`d because they send provider requests; they are in `tests/cli_live.rs` and `tests/cli_server.rs` and are run explicitly with `--ignored` and the environment variables each test documents. `examples/live_client` drives a real daemon through scenario files (`cargo run --example live_client -- plan all` shows the steps without starting anything).
+The default suite needs no CLI or credentials. Tests that call real CLIs are `#[ignore]`d because they send provider requests. Run only the specific test you intend to authorize, with its required environment. See `tests/cli_live.rs` and `tests/cli_server.rs` for integration tests.
+
+For the Linux adapter-only native Claude test, build `agent-runner-cli-helper` first. Set `AGENT_RUNNER_LIVE_CLAUDE` and `AGENT_RUNNER_LIVE_HELPER` to trusted absolute executable paths, and `AGENT_RUNNER_LIVE_CLAUDE_VERSION` to the exact reviewed `--version` output. The test uses the current CLI login, submits two turns with synthetic input, and leaves a native transcript. It can consume quota or incur charges. It does not open a daemon database.
+
+```sh
+cargo test --locked --lib runtimes::cli::tests::live_claude_native_output_and_resume -- --exact --ignored --nocapture
+```
+
+`examples/live_client` drives a real daemon through scenario files (`cargo run --example live_client -- plan all` shows the steps without starting anything).
 
 ## License
 
