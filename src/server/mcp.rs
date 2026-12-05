@@ -43,6 +43,9 @@ fn tool(name: &str, max_skill_page: usize) -> Option<Tool> {
             "Durably admit a run and return its receipt, not its result. Omitted skills use defaults; an explicit ordered list replaces defaults, and an empty list disables them. Nonempty skills require SkillRead. Resume by server ID or an already registered native ID in the same namespace. Optional result_schema supports only the documented bounded subset. Retry lost responses with the same idempotency_key and request. Disconnecting does not cancel the run."
         }
         "runs_get" => "Read current run status. A failed run is data, not a failed lookup.",
+        "runs_metadata" => {
+            "Read pinned revisions, measured durations and optional usage. Observations need not be per-invocation totals."
+        }
         "runs_evidence" => {
             "Read terminal execution observations without output. Null evidence is not proof of non-execution."
         }

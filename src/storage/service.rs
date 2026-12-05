@@ -65,6 +65,7 @@ pub(crate) struct ServiceAdmission {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClaimedJob {
+    pub observations: crate::observations::Observations,
     pub namespace: Namespace,
     pub run_id: String,
     pub attempt_id: String,
@@ -135,6 +136,7 @@ impl StopCause {
 }
 
 struct FinishContext {
+    observations: crate::observations::Observations,
     stop: Option<StopCause>,
     max_result_bytes: usize,
     now_ms: i64,
@@ -168,10 +170,14 @@ impl SqliteStore {
         normalized: &[u8],
     ) -> Result<Option<StoredRun>, StorageError> {
         match load_run_by_key(&self.connection, namespace, key)? {
-            Some(run) if run.normalized_request != normalized => {
-                Err(StorageError::IdempotencyConflict)
-            }
             Some(run) => {
+                super::inputs::compare(
+                    &self.connection,
+                    self.input_policy.as_ref(),
+                    namespace,
+                    &run,
+                    normalized,
+                )?;
                 let managed: bool = self.connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM service_jobs WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3)",
                     params![namespace.owner_id, namespace.client_id, run.run_id], |row| row.get(0),
@@ -195,9 +201,13 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = load_run_by_key(&tx, ns, &admission.idempotency_key)? {
-            if existing.normalized_request != admission.normalized_request {
-                return Err(StorageError::IdempotencyConflict);
-            }
+            super::inputs::compare(
+                &tx,
+                self.input_policy.as_ref(),
+                ns,
+                &existing,
+                &admission.normalized_request,
+            )?;
             let managed: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM service_jobs WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3)",
                 params![ns.owner_id, ns.client_id, existing.run_id], |row| row.get(0),
@@ -352,7 +362,14 @@ impl SqliteStore {
         )?;
         let stored =
             super::queries::load_run(&tx, ns, &run_id)?.ok_or(StorageError::InvalidState)?;
+        super::inputs::enroll(&tx, self.input_policy.as_ref(), admission, &run_id)?;
+        super::observations::admit(&tx, admission, &run_id, &attempt_id)?;
         tx.commit()?;
+        // A missing local clock must not turn a committed admission into an error.
+        let _ = self.connection.execute(
+            "INSERT INTO temp.attempt_clock(attempt,admitted) VALUES (?1,?2)",
+            params![attempt_id, super::observations::tick()],
+        );
         Ok(AdmissionOutcome::Accepted(stored))
     }
 
@@ -422,7 +439,7 @@ impl SqliteStore {
                  AND (waiting.access='exclusive' OR wanted.access='exclusive')
              ) ORDER BY j.queue_id LIMIT 1",
             [now_ms],
-            |row| Ok(ClaimedJob {
+            |row| Ok(ClaimedJob { observations:Default::default(),
                 namespace: Namespace { owner_id: row.get(0)?, client_id: row.get(1)? },
                 run_id: row.get(2)?, attempt_id: row.get(3)?, session_id: row.get(4)?,
                 credential_id: row.get(5)?, profile_id: row.get(6)?, workspace_id: row.get(7)?,
@@ -446,6 +463,11 @@ impl SqliteStore {
         tx.execute("UPDATE runs SET state = 'preparing' WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3 AND state = 'queued'", params![job.namespace.owner_id, job.namespace.client_id, job.run_id])?;
         tx.execute("UPDATE attempts SET state = 'preparing' WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3 AND attempt_id = ?4 AND state = 'queued'", params![job.namespace.owner_id, job.namespace.client_id, job.run_id, job.attempt_id])?;
         tx.commit()?;
+        job.observations.claim();
+        let _ = self.connection.execute(
+            "UPDATE temp.attempt_clock SET claimed=?1 WHERE attempt=?2",
+            params![super::observations::tick(), job.attempt_id],
+        );
         Ok(Some(job))
     }
 
@@ -514,6 +536,7 @@ impl SqliteStore {
                 &job.attempt_id,
                 &Candidate::stopped(),
                 FinishContext {
+                    observations: job.observations.clone(),
                     stop: Some(cause),
                     max_result_bytes: 4096,
                     now_ms,
@@ -593,6 +616,7 @@ impl SqliteStore {
             &job.attempt_id,
             &Candidate::stopped(),
             FinishContext {
+                observations: job.observations.clone(),
                 stop: Some(cause),
                 max_result_bytes: 4096,
                 now_ms,
@@ -642,6 +666,7 @@ impl SqliteStore {
             &job.attempt_id,
             candidate,
             FinishContext {
+                observations: job.observations.clone(),
                 stop,
                 max_result_bytes,
                 now_ms,
@@ -689,6 +714,7 @@ impl SqliteStore {
                 &attempt_id,
                 &Candidate::stopped(),
                 FinishContext {
+                    observations: Default::default(),
                     stop: Some(actual),
                     max_result_bytes: 4096,
                     now_ms,
@@ -817,6 +843,7 @@ impl SqliteStore {
             &job.attempt_id,
             candidate,
             FinishContext {
+                observations: job.observations.clone(),
                 stop,
                 max_result_bytes,
                 now_ms,
@@ -1059,6 +1086,7 @@ impl SqliteStore {
                 disposition: SessionDisposition::Uncertain,
             },
             FinishContext {
+                observations: Default::default(),
                 stop: Some(cause),
                 max_result_bytes: 4096,
                 now_ms: wall_clock_ms()?,
@@ -1079,6 +1107,7 @@ impl SqliteStore {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             if cursor == 0 {
+                tx.execute("DELETE FROM temp.attempt_clock", [])?;
                 let unmanaged: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs r LEFT JOIN service_jobs j USING (owner_id, client_id, run_id) WHERE j.queue_id IS NULL AND r.state IN ('queued', 'preparing', 'running', 'validating'))",
                     [], |row| row.get(0),
@@ -1130,6 +1159,7 @@ impl SqliteStore {
                         &attempt_id,
                         &candidate,
                         FinishContext {
+                            observations: Default::default(),
                             stop: Some(cause),
                             max_result_bytes: 4096,
                             now_ms,
@@ -1223,6 +1253,7 @@ fn expire_waiting(tx: &Transaction<'_>, now_ms: i64) -> Result<(), StorageError>
             &attempt_id,
             &Candidate::stopped(),
             FinishContext {
+                observations: Default::default(),
                 stop: Some(stop),
                 max_result_bytes: 4096,
                 now_ms,
@@ -1241,6 +1272,7 @@ fn finish_tx(
     context: FinishContext,
 ) -> Result<(), StorageError> {
     let FinishContext {
+        observations,
         stop,
         max_result_bytes,
         now_ms,
@@ -1385,6 +1417,15 @@ fn finish_tx(
             return Err(StorageError::InvalidState);
         }
     }
+    super::inputs::finish(tx, namespace, run_id, now_ms)?;
+    super::observations::finish(
+        tx,
+        namespace,
+        run_id,
+        attempt_id,
+        &observations,
+        stop.is_some(),
+    )?;
     Ok(())
 }
 

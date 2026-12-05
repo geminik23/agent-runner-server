@@ -146,6 +146,9 @@ pub(crate) struct Facts {
 }
 
 impl Facts {
+    pub(crate) fn reason(&self) -> Value {
+        json!(self.code)
+    }
     pub fn preparation(reason: &str) -> Self {
         Self {
             phase: Phase::Preparation,

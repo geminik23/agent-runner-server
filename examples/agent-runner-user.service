@@ -1,0 +1,15 @@
+[Unit]
+Description=Local Agent Runner (user)
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/agent-runner-server --config %h/.config/agent-runner/config.json
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=120s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

@@ -989,6 +989,22 @@ async fn queued_deadline_expires_while_execution_slot_is_occupied() {
             .state,
         "running"
     );
+    let view = service
+        .handle()
+        .get_metadata(&client, &second.run_id, 16384)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view["timing"]["queue_ms"].is_null());
+    assert!(view["timing"]["total_ms"].is_u64());
+    let facts = service
+        .handle()
+        .get_evidence(&client, &second.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts["evidence"]["dispatch"], "proven_unstarted");
+    assert_eq!(facts["evidence"]["phase"], "queue");
     backend.release.notify_one();
     assert_eq!(
         wait_terminal(&service, &client, &first.run_id).await,

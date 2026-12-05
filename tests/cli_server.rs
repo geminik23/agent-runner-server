@@ -209,7 +209,7 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
         ID,
         &format!("$CODEX_HOME/sessions/2026/11/07/rollout-fixture-{ID}.jsonl"),
         &format!(
-            "{{\"type\":\"thread.started\",\"thread_id\":\"{ID}\"}}\n{{\"type\":\"turn.started\"}}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"codex fixture\"}}}}\n{{\"type\":\"turn.completed\"}}"
+            "{{\"type\":\"thread.started\",\"thread_id\":\"{ID}\"}}\n{{\"type\":\"turn.started\"}}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"codex fixture\"}}}}\n{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":123}}}}"
         ),
     );
     cli_fixture(
@@ -219,7 +219,7 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
             .unwrap(),
         ID,
         "$CLAUDE_CONFIG_DIR/projects/fixture/${sid}.jsonl",
-        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"${sid}\",\"result\":\"claude fixture\",\"permission_denials\":[]}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"${sid}\",\"result\":\"claude fixture\",\"usage\":{\"input_tokens\":123},\"permission_denials\":[]}",
     );
     cli_fixture(
         &temp.path().join("fake-native"),
@@ -263,7 +263,7 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
         "access":{"max_request_bytes":8192,"max_skill_bytes":1024,"max_identifier_bytes":128},
         "run":{"max_outstanding":8,"max_workers":2,"database_queue":16,"event_buffer":16,"max_events_per_run":32,"max_event_bytes":2048,"max_result_bytes":4096,"max_page_size":16,"run_timeout_ms":10000,"cleanup_grace_ms":3000,"poll_interval_ms":5},
         "transport":{"max_request_bytes":16384,"max_response_bytes":1048576,"max_header_bytes":8192,"max_inflight":16,"max_connections":16,"connection_idle_timeout_ms":4000,"connection_max_lifetime_ms":30000,"requests_per_second":1000,"burst":1000,"request_timeout_ms":2000,"shutdown_grace_ms":4000,"max_mcp_sessions":4,"mcp_session_idle_ms":60000},
-        "clients":[{"credential_id":"full","generation":"v1","secret_file":"secret","owner_id":"owner","client_id":"client","scopes":["run_start","run_read","run_cancel","session_read"],"profiles":["codex","claude","native"]}],
+        "clients":[{"credential_id":"full","generation":"v1","secret_file":"secret","owner_id":"owner","client_id":"client","scopes":["run_start","run_read","run_cancel","session_read","operations_read"],"profiles":["codex","claude","native"]}],
         "workspaces":{"ownership_directory":"owner","entries":[
             {"id":"a","revision":"v1","access":"exclusive","location":{"kind":"existing","path":"a"}},
             {"id":"b","revision":"v1","access":"exclusive","location":{"kind":"existing","path":"b"}}
@@ -387,6 +387,25 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
             .await
             .unwrap();
             assert_eq!(state, "succeeded", "{profile} {turn}");
+            let meta = mcp(
+                &client,
+                &url,
+                &bearer,
+                "runs_metadata",
+                json!({"run_id":run}),
+            )
+            .await;
+            assert_eq!(
+                meta["runtime"]["observed_version"],
+                example_profile(profile)["version"]["expected_stdout"]
+            );
+            assert_eq!(
+                meta["usage"]["observations"][0]["tokens"]["input"], 123,
+                "{meta}"
+            );
+            assert!(
+                meta["timing"]["execution_ms"].is_u64() && meta["timing"]["cleanup_ms"].is_u64()
+            );
             session = json!({"mode":"resume","session_id":receipt["session_id"]});
         }
         // A registered session whose native transcript vanished is rejected before the CLI starts,
@@ -554,6 +573,24 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
     })
     .await
     .unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("{url}{path}"))
+            .bearer_auth(&bearer)
+            .send()
+    };
+    let ready: Value = get("/health/ready").await.unwrap().json().await.unwrap();
+    assert_eq!(ready["status"], "degraded");
+    assert_eq!(ready["accepting_runs"], true);
+    let profiles: Value = get("/v1/operations/profiles")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profiles["profiles"][2]["reason"], "executable_changed");
+    assert_eq!(profiles["profiles"][1]["status"], "passed");
+    assert!(!profiles.to_string().contains("fake-native"));
     assert_eq!(view["evidence"]["phase"], "preflight");
     assert_eq!(
         view["evidence"]["error"],

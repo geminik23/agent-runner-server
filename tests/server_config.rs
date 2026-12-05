@@ -780,3 +780,85 @@ async fn quarantine_commands_release_a_session_left_by_a_crashed_daemon() {
         .unwrap();
     assert_eq!(response.status(), 202);
 }
+
+#[tokio::test]
+async fn input_policy_is_opt_in_and_uses_a_dedicated_key() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let config = root.join("config.json");
+    secret(&root.join("secret"));
+    secret(&root.join("digest"));
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut value = settings(port);
+    for invalid in [
+        json!({"input_retention_ms":1}),
+        json!({"request_digest_key_file":"digest","input_retention_ms":1}),
+    ] {
+        value["retention"] = invalid;
+        write_config(&config, &value);
+        assert!(PreparedServer::load(&config).is_err());
+    }
+    fs::write(root.join("digest"), "51".repeat(32)).unwrap();
+    let server = PreparedServer::load(&config)
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(server.run(stop.clone()));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let submit = |prompt: &str| {
+        client.post(format!("http://127.0.0.1:{port}/v1/runs")).bearer_auth(format!("full.{}","07".repeat(32))).json(&json!({"profile_id":"profile","workspace_id":"workspace","input":{"request":prompt},"idempotency_key":"digest"})).send()
+    };
+    let first = submit("unique input").await.unwrap();
+    assert_eq!(first.status(), 202);
+    let receipt: Value = first.json().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let purged: bool = rusqlite::Connection::open(root.join("runs.sqlite"))
+                .unwrap()
+                .query_row("SELECT purged FROM input_retention", [], |r| r.get(0))
+                .unwrap();
+            if purged {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let replay = submit("unique input").await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["run_id"],
+        receipt["run_id"]
+    );
+    assert_eq!(submit("different").await.unwrap().status(), 409);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    value["retention"] = json!({"request_digest_key_file":"digest"});
+    write_config(&config, &value);
+    fs::write(root.join("digest"), "52".repeat(32)).unwrap();
+    assert!(
+        PreparedServer::load(&config)
+            .unwrap()
+            .start()
+            .await
+            .is_err()
+    );
+    fs::write(root.join("digest"), "51".repeat(32)).unwrap();
+    let server = PreparedServer::load(&config)
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(server.run(stop.clone()));
+    assert_eq!(submit("unique input").await.unwrap().status(), 200);
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}

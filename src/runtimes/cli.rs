@@ -703,6 +703,7 @@ impl CliBackend {
         request: ExecutionRequest,
         events: EventSink,
         cancellation: CancellationToken,
+        observations: crate::observations::Observations,
     ) -> ExecutionResult {
         let fail = |code: &str, cleanup, disposition, session| {
             self.result(
@@ -760,8 +761,15 @@ impl CliBackend {
                 None,
             );
         }
+        observations.usage(crate::observations::Usage::unavailable());
         let unpinned_version = match self.probe(cancellation.clone()).await {
-            Ok(observed) => observed,
+            Ok(observed) => {
+                // A successful pinned probe compared the trimmed output byte-for-byte.
+                if let Some(version) = observed.as_ref().or(self.expected_version.as_ref()) {
+                    observations.cli(version, self.expected_version.is_some());
+                }
+                observed
+            }
             Err(_) if cancellation.is_cancelled() => {
                 return self.result(
                     &request,
@@ -989,6 +997,7 @@ impl CliBackend {
             terminal_seen: false,
         }));
         let observer: Option<ProcessObserver> = {
+            let observations = observations.clone();
             let stream = Arc::clone(&stream);
             let events = Arc::clone(&events);
             let metadata = metadata.clone();
@@ -1012,12 +1021,14 @@ impl CliBackend {
                             && !state.child_started
                         {
                             state.child_started = true;
+                            observations.started();
                             Some("cli_child_started")
                         } else if line == b"\x1eagent-runner:child-exited\n"
                             && state.child_started
                             && !state.child_exited
                         {
                             state.child_exited = true;
+                            observations.exited();
                             Some("cli_child_exited")
                         } else if line == b"\x1eagent-runner:descendants-reaped\n"
                             && state.child_exited
@@ -1137,6 +1148,23 @@ impl CliBackend {
                 );
             }
         };
+        if reaped
+            && report.direct_io_settled()
+            && report.exit.is_some_and(|exit| exit.signal.is_none())
+        {
+            observations.settled();
+        }
+        if let Some(session) = session.as_ref()
+            && let Some(version) = self.expected_version.as_deref()
+            && self.kind.valid_native_id(&session.native_id)
+        {
+            observations.usage(super::usage::collect(
+                self.kind,
+                version,
+                &report.stdout.bytes,
+                &session.native_id,
+            ));
+        }
         let with_version = |mut warnings: Vec<ExecutionWarning>| {
             if let Some(version) = &unpinned_version {
                 warnings.push(ExecutionWarning {
@@ -1278,13 +1306,22 @@ impl ExecutionBackend for CliBackend {
             })
         })
     }
+    fn execute_observed<'a>(
+        &'a self,
+        request: ExecutionRequest,
+        events: EventSink,
+        cancellation: CancellationToken,
+        observations: crate::observations::Observations,
+    ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
+        Box::pin(self.run(request, events, cancellation, observations))
+    }
     fn execute<'a>(
         &'a self,
         request: ExecutionRequest,
         events: EventSink,
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
-        Box::pin(self.run(request, events, cancellation))
+        Box::pin(self.run(request, events, cancellation, Default::default()))
     }
 }
 

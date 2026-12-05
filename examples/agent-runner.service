@@ -1,0 +1,20 @@
+[Unit]
+Description=Local Agent Runner (dedicated account)
+After=local-fs.target
+
+[Service]
+Type=exec
+User=agent-runner
+Group=agent-runner
+Environment=HOME=/var/lib/agent-runner
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/var/lib/agent-runner
+ExecStart=/usr/local/bin/agent-runner-server --config /etc/agent-runner/config.json
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=120s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

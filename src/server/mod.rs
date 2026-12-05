@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     access::{AuthenticatedClient, ClientAccessControl, Scope},
-    application::{RunHandle, RunService, ServiceError},
+    application::{OperatorView, RunHandle, RunService, ServiceError},
 };
 use sessions::{BoundSessions, PRINCIPAL};
 use wire::ApiError;
@@ -935,6 +935,29 @@ async fn rest(State(shared): State<Arc<Shared>>, request: Request) -> Response {
             }
         };
     }
+    let operation = match path.as_slice() {
+        ["", "health", "live"] => Some(OperatorView::Live),
+        ["", "health", "ready"] => Some(OperatorView::Ready),
+        ["", "v1", "operations", "profiles"] => Some(OperatorView::Profiles),
+        ["", "v1", "operations", "status"] => Some(OperatorView::Status),
+        ["", "v1", "operations", "quarantine"] => Some(OperatorView::Quarantine),
+        _ => None,
+    };
+    if method == Method::GET
+        && let Some(view) = operation
+    {
+        if request.uri().query().is_some() {
+            return response(ApiError::invalid());
+        }
+        return match shared
+            .handle
+            .operations(&principal.client, view, shared.limits.max_response_bytes)
+            .await
+        {
+            Ok(value) => json_response(StatusCode::OK, &value),
+            Err(e) => response(e.into()),
+        };
+    }
     let (name, args) = match (method, path.as_slice()) {
         (&Method::GET, ["", "v1", "agents"]) => ("agents_list", json!({})),
         (&Method::GET, ["", "v1", "agents", "capabilities"]) => ("agents_capabilities", json!({})),
@@ -1005,6 +1028,9 @@ async fn rest(State(shared): State<Arc<Shared>>, request: Request) -> Response {
         (&Method::POST, ["", "v1", "runs"]) => ("agents_start", body),
         (&Method::GET, ["", "v1", "runs", id]) => ("runs_get", json!({"run_id":id})),
         (&Method::GET, ["", "v1", "runs", id, "result"]) => ("runs_result", json!({"run_id":id})),
+        (&Method::GET, ["", "v1", "runs", id, "metadata"]) => {
+            ("runs_metadata", json!({"run_id":id}))
+        }
         (&Method::GET, ["", "v1", "runs", id, "evidence"]) => {
             ("runs_evidence", json!({"run_id":id}))
         }

@@ -101,7 +101,7 @@ fn evidence_is_atomic_bounded_and_original_across_recovery_and_migration() {
         .payload;
     store
         .connection
-        .execute_batch("ALTER TABLE results DROP COLUMN evidence; PRAGMA user_version=7")
+        .execute_batch("DROP TABLE input_retention; DROP TABLE run_observations; ALTER TABLE results DROP COLUMN evidence; PRAGMA user_version=7")
         .unwrap();
     drop(store);
     let store = SqliteStore::open(&path).unwrap();
@@ -2004,6 +2004,9 @@ fn uncertain_materialization_is_quarantined_until_explicit_operator_settlement()
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
+    let quarantine = store.quarantine_summary().unwrap();
+    assert_eq!(quarantine.counts["workspace"], 1);
+    assert!(quarantine.workspaces.contains("scratch"));
     assert!(held && uncertain);
     assert!(
         store
@@ -2372,6 +2375,10 @@ fn finish_bound_with(
 fn settled_cleanup_keeps_only_the_failed_session_reserved() {
     let mut store = SqliteStore::open_in_memory().unwrap();
     let session = finish_bound_with(&mut store, "failed", "native-failed", CleanupState::Settled);
+    assert_eq!(
+        store.quarantine_summary().unwrap().counts["session_only"],
+        1
+    );
     // No process from the run remains, so other new sessions in the realm are admitted and launched.
     assert!(matches!(
         store.service_admit(&admission("other")),
@@ -2456,4 +2463,307 @@ fn the_started_process_is_recorded_once_and_listed_with_the_quarantine() {
     let listed = store.quarantined_runs().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].process.as_ref(), Some(&record));
+}
+
+fn input_policy(ms: Option<i64>) -> super::inputs::InputPolicy {
+    super::inputs::InputPolicy {
+        key: zeroize::Zeroizing::new([37; 32]),
+        retention_ms: ms,
+    }
+}
+
+#[test]
+fn input_expiration_is_atomic_and_preserves_digest_after_restart() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("retention");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(Some(10)))).unwrap();
+    let mut a = admission("private");
+    a.manifest = br#"{"version":2,"prompt":"private"}"#.to_vec();
+    db.service_admit(&a).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    db.service_prepare_prompt(&job, "private", 4096, a.skill_bounds, 1001)
+        .unwrap()
+        .unwrap();
+    let copies = |db: &SqliteStore| {
+        db.connection.query_row("SELECT length(normalized_request)>0,length(manifest)>0,EXISTS(SELECT 1 FROM attempt_prompt_snapshots) FROM runs WHERE run_id=?1",[&job.run_id],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).unwrap()
+    };
+    db.run_retention_maintenance(20000).unwrap();
+    assert_eq!(copies(&db), (true, true, true));
+    db.service_launch(&job, 1002).unwrap();
+    db.service_event(
+        &job,
+        "run.session",
+        b"{}",
+        Some(&SessionRef {
+            runtime: "dummy".into(),
+            state_realm: "dummy".into(),
+            native_id: "native".into(),
+        }),
+        8,
+    )
+    .unwrap();
+    db.service_finish(&job, &success(), 1003, 1024).unwrap();
+    db.run_retention_maintenance(1012).unwrap();
+    assert_eq!(copies(&db), (true, true, true));
+    db.connection.execute_batch("CREATE TRIGGER fail_purge BEFORE UPDATE OF purged ON input_retention BEGIN SELECT RAISE(ABORT,'fault'); END").unwrap();
+    assert!(db.run_retention_maintenance(1013).is_err());
+    assert_eq!(copies(&db), (true, true, true));
+    db.connection
+        .execute_batch("DROP TRIGGER fail_purge")
+        .unwrap();
+    drop(db);
+    let mut db = SqliteStore::open(&path).unwrap();
+    assert!(db.configure_inputs(None).is_err());
+    assert!(
+        db.service_replay(&a.namespace, &a.idempotency_key, &a.normalized_request)
+            .is_err()
+    );
+    db.configure_inputs(Some(input_policy(None))).unwrap();
+    db.run_retention_maintenance(1013).unwrap();
+    db.run_retention_maintenance(0).unwrap();
+    assert_eq!(copies(&db), (false, false, false));
+    assert!(matches!(
+        db.service_admit(&a),
+        Ok(AdmissionOutcome::Existing(_))
+    ));
+    a.normalized_request.push(1);
+    assert!(matches!(
+        db.service_admit(&a),
+        Err(StorageError::IdempotencyConflict)
+    ));
+    assert!(db.get_result(&a.namespace, &job.run_id).unwrap().is_some());
+    let mut resume = admission("resume");
+    resume.resume_session_id = Some(job.session_id);
+    assert!(matches!(
+        db.service_admit(&resume),
+        Ok(AdmissionOutcome::Accepted(_))
+    ));
+    assert_eq!(
+        db.connection
+            .query_row("SELECT count(*) FROM input_retention", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    db.connection
+        .execute_batch("UPDATE input_retention SET normalization=2")
+        .unwrap();
+    assert!(matches!(
+        db.service_admit(&a),
+        Err(StorageError::InvalidState)
+    ));
+    assert!(db.configure_inputs(Some(input_policy(None))).is_err());
+}
+
+#[test]
+fn input_expiration_waits_for_delivery_and_quarantine() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_inputs(Some(input_policy(Some(1)))).unwrap();
+    let a = admission("inbox");
+    db.service_admit(&a).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    bind_completion(&db, &job.run_id, "delivery", "inbox", r#"["succeeded"]"#);
+    db.service_launch(&job, 1001).unwrap();
+    db.service_event(
+        &job,
+        "run.session",
+        b"{}",
+        Some(&SessionRef {
+            runtime: "dummy".into(),
+            state_realm: "dummy".into(),
+            native_id: "native".into(),
+        }),
+        8,
+    )
+    .unwrap();
+    db.service_finish(&job, &success(), 1002, 1024).unwrap();
+    finish_bound_with(&mut db, "reserved", "protected", CleanupState::Uncertain);
+    db.run_retention_maintenance(1010).unwrap();
+    let remaining = |db: &SqliteStore| {
+        db.connection
+            .query_row(
+                "SELECT count(*) FROM input_retention WHERE purged=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(remaining(&db), 2);
+    db.completion_maintenance(12000).unwrap();
+    db.run_retention_maintenance(12000).unwrap();
+    assert_eq!(remaining(&db), 1);
+    assert_eq!(db.quarantine_summary().unwrap().counts["realm"], 1);
+    assert_eq!(
+        db.get_run(&a.namespace, &job.run_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn migration_from_eight_preserves_bytes_and_rolls_back_on_collision() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("old");
+    let mut db = SqliteStore::open(&path).unwrap();
+    let a = admission("legacy");
+    db.service_admit(&a).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    db.service_launch(&job, 1001).unwrap();
+    db.service_finish(&job, &success(), 1002, 1024).unwrap();
+    let result = db.get_result(&a.namespace, &job.run_id).unwrap().unwrap();
+    db.connection
+        .execute_batch("DROP TABLE run_observations; PRAGMA user_version=8")
+        .unwrap();
+    drop(db);
+    assert!(SqliteStore::open(&path).is_err());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        8
+    );
+    assert!(conn.prepare("SELECT * FROM run_observations").is_err());
+    conn.execute_batch("DROP TABLE input_retention").unwrap();
+    drop(conn);
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(Some(1)))).unwrap();
+    db.run_retention_maintenance(20000).unwrap();
+    let meta = db
+        .run_observations(&a.namespace, &job.run_id, true, 128, 16384)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["recorded"], false);
+    assert!(meta["usage"].is_null());
+    assert!(meta["profile"]["revision"].is_null());
+    assert_eq!(
+        db.get_result(&a.namespace, &job.run_id)
+            .unwrap()
+            .unwrap()
+            .payload,
+        result.payload
+    );
+    assert!(matches!(
+        db.service_admit(&a),
+        Ok(AdmissionOutcome::Existing(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capacity_distinguishes_conflict_from_worker_occupancy() {
+    let temp = tempdir().unwrap();
+    let registry = workspace_registry(temp.path());
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    for (key, path) in [
+        ("long", "alias_a"),
+        ("overlap", "sub_a"),
+        ("independent", "read_b"),
+    ] {
+        let mut a = workspace_admission(key, path, &registry);
+        if key == "independent" {
+            a.state_realm = "other".into();
+        }
+        db.service_admit(&a).unwrap();
+    }
+    let first = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(db.occupancy().unwrap(), (2, 1));
+    let short = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(short.workspace_id, "read_b");
+    finish_before_launch(&mut db, &short);
+    assert_eq!(db.occupancy().unwrap(), (1, 1));
+    assert!(db.service_claim(1001).unwrap().is_none());
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    finish_before_launch(&mut db, &first);
+    let next = db.service_claim(1002).unwrap().unwrap();
+    assert_eq!(next.workspace_id, "sub_a");
+    finish_before_launch(&mut db, &next);
+    let queue = |j: &crate::storage::service::ClaimedJob| {
+        db.run_observations(&j.namespace, &j.run_id, false, 128, 16384)
+            .unwrap()
+            .unwrap()["timing"]["queue_ms"]
+            .as_u64()
+            .unwrap()
+    };
+    eprintln!(
+        "independent={}ms overlapping={}ms",
+        queue(&short),
+        queue(&next)
+    );
+    assert!(queue(&next) >= 12);
+    assert_eq!(db.occupancy().unwrap(), (0, 0));
+}
+
+#[test]
+fn metadata_limits_and_clock_discontinuities_do_not_change_results() {
+    use crate::observations::{Kind, Measurement, Scope, Usage};
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    let mut a = admission("redact");
+    a.profile_revision = "/internal/secret".into();
+    db.service_admit(&a).unwrap();
+    db.service_recover(500).unwrap();
+    let job = db.service_claim(900).unwrap().unwrap();
+    let mut u = Usage::unavailable();
+    for n in 0..16 {
+        u.record(
+            Measurement {
+                source: "credits".into(),
+                scope: Scope::Step,
+                kind: Kind::Delta,
+                credits: Some(n),
+                tokens: None,
+                cost: None,
+                model: Some(format!("model-{n}")),
+                zero_origin: None,
+            },
+            false,
+        );
+    }
+    job.observations.usage(u);
+    db.service_launch(&job, 901).unwrap();
+    db.service_finish(&job, &success(), 902, 1024).unwrap();
+    let view = |limit| {
+        db.run_observations(&a.namespace, &job.run_id, false, 128, limit)
+            .unwrap()
+            .unwrap()
+    };
+    let full = view(16384);
+    assert_eq!(full["usage"]["observations"].as_array().unwrap().len(), 16);
+    assert!(full["timing"]["total_ms"].is_null() && full["timing"]["queue_ms"].is_null());
+    assert!(full["profile"]["revision"].is_null());
+    assert!(!full.to_string().contains("secret"));
+    let small = view(1024);
+    assert_eq!(small["usage"]["omitted"], true);
+    assert_eq!(small["state"], "succeeded");
+    assert_eq!(view(16384), full);
+}
+
+#[test]
+fn digest_is_separated_by_namespace_and_not_recomputed_on_replay() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_inputs(Some(input_policy(Some(1)))).unwrap();
+    let a = admission("same");
+    let mut b = admission("same");
+    b.namespace.client_id = "other".into();
+    b.state_realm = "another".into();
+    for input in [&a, &b] {
+        db.service_admit(input).unwrap();
+        assert!(matches!(
+            db.service_admit(input),
+            Ok(AdmissionOutcome::Existing(_))
+        ));
+    }
+    assert_eq!(
+        db.connection
+            .query_row(
+                "SELECT count(DISTINCT digest) FROM input_retention",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
 }

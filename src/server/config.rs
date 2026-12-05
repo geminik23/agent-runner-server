@@ -44,7 +44,7 @@ struct Configuration {
     #[serde(default)]
     delivery: Option<crate::delivery::DeliveryConfig>,
     #[serde(default)]
-    retention: Option<RetentionConfig>,
+    retention: Option<RetentionSettings>,
     #[serde(default)]
     workspaces: Option<WorkspaceConfig>,
 }
@@ -138,13 +138,21 @@ enum Scenario {
     Failure,
 }
 
-/// Fully checked server assembly inputs; secret bytes are held only by access control.
+/// Checked assembly inputs with separate authentication and optional replay secrets.
 pub struct PreparedServer {
     common: Common,
     profiles: Vec<BackendProfile>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionSettings {
+    result_event_retention_ms: Option<u64>,
+    input_retention_ms: Option<u64>,
+    request_digest_key_file: Option<PathBuf>,
+}
 struct Common {
+    inputs: Option<crate::storage::inputs::InputPolicy>,
     listen: SocketAddr,
     database: PathBuf,
     access: Arc<ClientAccessControl>,
@@ -187,12 +195,36 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
     {
         return Err("invalid_server_settings".into());
     }
-    if config
-        .retention
-        .as_ref()
-        .is_some_and(|retention| retention.milliseconds().is_err())
-    {
-        return Err("invalid_retention".into());
+    let mut retention = None;
+    let mut inputs = None;
+    if let Some(settings) = config.retention {
+        retention = settings
+            .result_event_retention_ms
+            .map(|result_event_retention_ms| RetentionConfig {
+                result_event_retention_ms,
+            });
+        if retention
+            .as_ref()
+            .is_some_and(|r| r.milliseconds().is_err())
+        {
+            return Err("invalid_retention".into());
+        }
+        if let Some(file) = settings.request_digest_key_file {
+            let key = read_secret(&root.join(file))?;
+            let retention_ms = settings
+                .input_retention_ms
+                .map(|ms| {
+                    RetentionConfig {
+                        result_event_retention_ms: ms,
+                    }
+                    .milliseconds()
+                })
+                .transpose()
+                .map_err(|_| "invalid_retention")?;
+            inputs = Some(crate::storage::inputs::InputPolicy { key, retention_ms });
+        } else if settings.input_retention_ms.is_some() || retention.is_none() {
+            return Err("invalid_retention".into());
+        }
     }
     if config.delivery.as_ref().is_some_and(|delivery| {
         !delivery.validate(
@@ -282,6 +314,14 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
         .into_iter()
         .map(|c| {
             let secret = read_secret(&root.join(c.secret_file))?;
+            if inputs.as_ref().is_some_and(|p| {
+                bool::from(subtle::ConstantTimeEq::ct_eq(
+                    p.key.as_slice(),
+                    secret.as_slice(),
+                ))
+            }) {
+                return Err("shared_digest_key");
+            }
             Ok(ClientRegistration::new(
                 c.credential_id,
                 CredentialSecret::new(*secret),
@@ -319,7 +359,8 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
             runs,
             transport,
             delivery: config.delivery,
-            retention: config.retention,
+            retention,
+            inputs,
             workspaces,
         },
         config.profiles,
@@ -428,13 +469,13 @@ impl PreparedServer {
         .map_err(ServerError::Service)
     }
     pub async fn start(self) -> Result<Server, ServerError> {
-        let service = RunService::open_with_workspaces(
+        let service = RunService::open_with_policies(
             self.common.database,
             self.common.access,
             self.profiles,
             self.common.runs,
             self.common.delivery,
-            self.common.retention,
+            (self.common.retention, self.common.inputs),
             self.common.workspaces,
         )
         .await

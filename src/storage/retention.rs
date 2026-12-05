@@ -95,6 +95,7 @@ impl SqliteStore {
         clock: impl Into<ServiceClock>,
     ) -> Result<(), StorageError> {
         let clock = clock.into();
+        self.purge_inputs(clock)?;
         let before_lock = clock.read()?;
         let due: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM run_retention r WHERE purged=0 AND (expired=1 OR (expires_ms<=?1 AND NOT EXISTS (SELECT 1 FROM completion_bindings b WHERE b.owner_id=r.owner_id AND b.client_id=r.client_id AND b.run_id=r.run_id AND b.charged=1))))",

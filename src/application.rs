@@ -257,7 +257,14 @@ impl Database {
     }
 }
 
+#[derive(Clone)]
+struct Check {
+    at: std::time::Instant,
+    wall_ms: Option<i64>,
+    failure: Option<Facts>,
+}
 struct Shared {
+    checks: Mutex<HashMap<String, Check>>,
     database: Database,
     access: Arc<ClientAccessControl>,
     profiles: Arc<HashMap<String, BackendProfile>>,
@@ -274,6 +281,109 @@ struct Shared {
     shutdown: CancellationToken,
     available: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OperatorView {
+    Live,
+    Ready,
+    Status,
+    Profiles,
+    Quarantine,
+}
+
+impl Check {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < Duration::from_secs(60)
+    }
+}
+
+impl Shared {
+    fn operator_report(
+        &self,
+        store: &SqliteStore,
+        registry: &HashMap<String, crate::access::ExecutionProfile>,
+        view: OperatorView,
+        budget: usize,
+    ) -> Result<Value, AccessError> {
+        let (queued, busy) = store.occupancy()?;
+        let saturated = queued + busy >= self.limits.max_outstanding;
+        if view == OperatorView::Status {
+            return Ok(json!({
+                "queued":queued,"workers_busy":busy,"max_workers":self.limits.max_workers,
+                "max_outstanding":self.limits.max_outstanding,"workers_full":busy>=self.limits.max_workers,
+                "saturated":saturated
+            }));
+        }
+        let checks = self
+            .checks
+            .lock()
+            .map_err(|_| AccessError::Unavailable)?
+            .clone();
+        if view == OperatorView::Ready {
+            let available = self.available.load(Ordering::Acquire) && !self.shutdown.is_cancelled();
+            let status = if !available {
+                "unavailable"
+            } else if checks.values().any(|c| c.fresh() && c.failure.is_some()) {
+                "degraded"
+            } else {
+                "healthy"
+            };
+            return Ok(
+                json!({"status":status,"accepting_runs":available && !saturated,"saturated":saturated}),
+            );
+        }
+        let quarantine = store.quarantine_summary()?;
+        let mut profiles: Vec<_> = self.profiles.values().collect();
+        profiles.sort_by_key(|p| &p.profile_id);
+        let mut items = Vec::new();
+        let mut remaining = budget.saturating_sub(512);
+        let mut omitted = false;
+        for profile in profiles {
+            let id = &profile.profile_id;
+            if crate::observations::public_label(id).is_none() {
+                omitted = true;
+                continue;
+            }
+            let Some(registered) = registry.get(id) else {
+                continue;
+            };
+            let workspace = !registered.workspaces().is_disjoint(&quarantine.workspaces);
+            let realm = quarantine
+                .realms
+                .contains(&(registered.runtime().to_owned(), profile.state_realm.clone()));
+            let origin = quarantine.profiles.contains(id);
+            if view == OperatorView::Quarantine && !origin && !realm && !workspace {
+                continue;
+            }
+            let mut item = json!({"profile_id":id,"realm_restricted":realm,"workspace_id_held":workspace,"has_quarantined_run":origin});
+            if view == OperatorView::Profiles {
+                let last = checks.get(id);
+                let current = last.filter(|c| c.fresh());
+                item["checked_ms"] = json!(last.and_then(|v| v.wall_ms));
+                item["status"] = json!(match current {
+                    None => "unknown",
+                    Some(c) if c.failure.is_some() => "failed",
+                    Some(_) => "passed",
+                });
+                item["reason"] = match current {
+                    None if last.is_none() => json!("unchecked"),
+                    None => json!("stale"),
+                    Some(c) => c.failure.map_or(Value::Null, |f| f.reason()),
+                };
+            }
+            let size = item.to_string().len() + 1;
+            if items.len() == 128 || size > remaining {
+                omitted = true;
+                break;
+            }
+            remaining -= size;
+            items.push(item);
+        }
+        Ok(
+            json!({"profiles":items,"omitted":omitted,"counts":quarantine.counts,"saturated":saturated}),
+        )
+    }
 }
 
 /// Owns the workers and the exclusive service guard for one SQLite database.
@@ -333,6 +443,31 @@ impl RunService {
         retention: Option<RetentionConfig>,
         workspaces: Option<WorkspaceConfig>,
     ) -> Result<Self, ServiceError> {
+        Self::open_with_policies(
+            path,
+            access,
+            profiles,
+            limits,
+            delivery,
+            (retention, None),
+            workspaces,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_policies(
+        path: impl AsRef<Path>,
+        access: Arc<ClientAccessControl>,
+        profiles: Vec<BackendProfile>,
+        limits: RunLimits,
+        delivery: Option<crate::delivery::DeliveryConfig>,
+        policies: (
+            Option<RetentionConfig>,
+            Option<crate::storage::inputs::InputPolicy>,
+        ),
+        workspaces: Option<WorkspaceConfig>,
+    ) -> Result<Self, ServiceError> {
+        let (retention, inputs) = policies;
         limits.validate()?;
         let workspaces = workspaces
             .map(|config| WorkspaceRegistry::prepare(config, Path::new(".")))
@@ -389,7 +524,10 @@ impl RunService {
         let path = path.as_ref().to_path_buf();
         let registry = workspaces.clone();
         let (store, guard, workspace_guard) = tokio::task::spawn_blocking(move || {
-            open_owned_store(&path, registry.as_deref(), &states)
+            let (mut store, guard, workspace) =
+                open_owned_store(&path, registry.as_deref(), &states)?;
+            store.configure_inputs(inputs)?;
+            Ok::<_, ServiceError>((store, guard, workspace))
         })
         .await
         .map_err(|_| ServiceError::Unavailable)??;
@@ -482,6 +620,7 @@ impl RunService {
         let (changes, _) = watch::channel(0_u64);
         let intake = Arc::new(Semaphore::new(limits.database_queue));
         let shared = Arc::new(Shared {
+            checks: Mutex::default(),
             database,
             access,
             profiles: Arc::new(profile_map),
@@ -992,6 +1131,59 @@ impl RunHandle {
                         validate_resource_id(&run_id, limits)?;
                         store
                             .service_evidence(namespace, &run_id, limit)
+                            .map_err(Into::into)
+                    })
+                    .map_err(Into::into)
+            })
+            .await
+    }
+
+    pub(crate) async fn operations(
+        &self,
+        client: &AuthenticatedClient,
+        view: OperatorView,
+        budget: usize,
+    ) -> Result<Value, ServiceError> {
+        self.shared
+            .access
+            .check_scope(client, Scope::OperationsRead)?;
+        if view == OperatorView::Live {
+            return Ok(json!({"live":true}));
+        }
+        let shared = self.shared.clone();
+        let client = client.clone();
+        self.shared
+            .database
+            .call(move |store| {
+                shared
+                    .access
+                    .with_operator(&client, |registry| {
+                        shared.operator_report(store, registry, view, budget)
+                    })
+                    .map_err(Into::into)
+            })
+            .await
+    }
+
+    /// Returns only the pinned, authorized projection, never the input manifest.
+    pub async fn get_metadata(
+        &self,
+        client: &AuthenticatedClient,
+        run_id: &str,
+        budget: usize,
+    ) -> Result<Option<Value>, ServiceError> {
+        let _intake = self.reserve_resource_call(run_id)?;
+        let access = Arc::clone(&self.shared.access);
+        let client = client.clone();
+        let id = run_id.to_owned();
+        self.shared
+            .database
+            .call(move |store| {
+                access
+                    .with_run_reader(&client, |ns, limits, skills| {
+                        validate_resource_id(&id, limits)?;
+                        store
+                            .run_observations(ns, &id, skills, limits.max_identifier_bytes, budget)
                             .map_err(Into::into)
                     })
                     .map_err(Into::into)
@@ -1981,7 +2173,13 @@ async fn preflight_backend(
     tokio::pin!(preflight);
     loop {
         tokio::select! {
-            result = &mut preflight => return Ok(result.err().map(|e| Facts::preflight(Some(&e)))),
+            result = &mut preflight => {
+                let failure=result.err().map(|e| Facts::preflight(Some(&e)));
+                if !cancellation.is_cancelled() && let Ok(mut checks)=shared.checks.lock(){
+                    checks.insert(job.profile_id.clone(),Check {at:std::time::Instant::now(),wall_ms:now_ms().ok(),failure});
+                }
+                return Ok(failure);
+            },
             _ = shared.shutdown.cancelled() => { cancellation.cancel(); return Ok(Some(Facts::preflight(None))); },
             _ = tokio::time::sleep(shared.limits.poll_interval) => {
                 if job_stopped(shared, job).await? { cancellation.cancel(); return Ok(Some(Facts::preflight(None))); }
@@ -2444,8 +2642,10 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
     let start_deadline = job.deadline_ms;
     let start_gate = Arc::clone(&shared.launch_gate);
     let start_shutdown = shared.shutdown.clone();
+    let observations = job.observations.clone();
     let mut backend_task = AbortOnDrop(tokio::spawn(async move {
-        let mut future = backend.execute(request, sink, backend_cancel);
+        let mut future =
+            backend.execute_observed(request, sink, backend_cancel, observations.clone());
         let gate = start_gate.lock().await;
         if start_shutdown.is_cancelled()
             || start_cancel.is_cancelled()
@@ -2453,6 +2653,7 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
         {
             return None;
         }
+        observations.handoff();
         let first = poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await;
         drop(gate);
         match first {
@@ -2677,6 +2878,8 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                 || result.run.metadata != job.metadata
                 || result.attempt.metadata != job.metadata
             {
+                job.observations
+                    .usage(crate::observations::Usage::unavailable());
                 uncertain_candidate("invalid_backend_observation")
             } else if !result_within_limit(&result, shared.limits.max_result_bytes) {
                 Candidate {
@@ -2987,5 +3190,21 @@ async fn collect_events(
             cancellation.cancel();
             return false;
         }
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::Check;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stale_checks_do_not_depend_on_wall_clock() {
+        let check = Check {
+            at: Instant::now() - Duration::from_secs(61),
+            wall_ms: Some(i64::MAX),
+            failure: None,
+        };
+        assert!(!check.fresh());
     }
 }

@@ -24,7 +24,7 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 - Prompts, skills and results are stored in SQLite in plaintext. Protect the database and its backups; model usage costs and data transmission follow the CLI/provider configuration.
 - Real MCP host integrations have not been validated. Webhook and Notion connectors are synthetic-test-only, not production integrations.
 
-**Database upgrade:** Opening a supported v1–v7 database for normal use migrates it atomically to v8. Stop the daemon and make a recoverable backup before upgrading. Older binaries reject v8. Keep workspace and native-state ownership records with their original database; rolling back only the database can lose launch history. Existing results are not reinterpreted or backfilled.
+**Database upgrade:** Opening a supported v1–v9 database for normal use migrates it atomically to v10. Stop the daemon and make a recoverable backup before upgrading. Older binaries reject v10. Back up the request digest key separately if configured. Keep workspace and native-state ownership records with their original database; rolling back only the database can lose launch history. Existing results are not reinterpreted or backfilled.
 
 ## Build
 
@@ -194,6 +194,7 @@ All REST bodies are JSON. MCP clients call the tool with the same arguments.
 | Submit or replay a run | `POST /v1/runs` | `agents_start` |
 | Run status | `GET /v1/runs/{run_id}` | `runs_get` |
 | Run result | `GET /v1/runs/{run_id}/result` | `runs_result` |
+| Run revisions, timing and optional usage | `GET /v1/runs/{run_id}/metadata` | `runs_metadata` |
 | Execution evidence without output | `GET /v1/runs/{run_id}/evidence` | `runs_evidence` |
 | Run events | `GET /v1/runs/{run_id}/events?limit=10&after=0` | `runs_events` |
 | Cancel a run | `POST /v1/runs/{run_id}/cancel` | `runs_cancel` |
@@ -238,6 +239,17 @@ Use `runs_evidence` with `run_read` to inspect the outcome without downloading t
 
 `evidence` is null while `pending`, after `expired`, and for `available` results without a recorded observation (including pre-upgrade results). `started_or_unknown` does not prove the agent started. Cleanup and session disposition describe the terminal decision, not current reservations. A warning count of zero with partial coverage is not evidence that every tool succeeded. A null `validation_passed` means no validation decision is reported. Check external effects before retrying.
 
+### Reading run metadata
+
+Use `runs_metadata` with `run_read` in the run's namespace. This is a separate projection, not the `metadata` field on existing responses. It returns `run_id`, `state`, `recorded`, `profile`, `workspace`, `runtime`, `timing` and `usage`. Only callers with `skill_read` can see ordered `skills` references. There are no prompts, paths, native session IDs or raw vendor events. Use short nonsecret revision and skill labels. Labels outside the safe character set or over 128 bytes may be withheld. `skills_omitted` signals omitted references to an authorized caller.
+
+- `recorded: false` means there is no observation record, including pre-v9 runs. No current settings are substituted. A new run exposes pinned references before completion; terminal measurements are not live counters. The projection survives result and input expiry.
+- `runtime.observed_version` comes from the successful execution-side check, not a query-time probe. It may be null for unrecognized version formats. `version_policy` distinguishes `pinned` and `accept_any` when observed.
+- `queue_ms` measures admission to claim, `preparation_ms` claim to backend handoff, and `total_ms` admission to finalization inside the terminal transaction, excluding its commit. `execution_ms` and `cleanup_ms` use helper marker receipt and settled collection, not exact OS event timestamps or model latency. Missing boundaries, including across restarts, are null, not zero. These intervals need not sum to the total.
+- `usage` is null without a recorded sample or capability decision. `unsupported` means the backend has no collector, `unavailable` means no trusted report, `partial` means incomplete or differently scoped observations, and `complete` requires verified invocation coverage. Only `usage.invocation` is attributable as a run total. Do not add it to `observations`, sum model breakdowns with overall totals, subtract session snapshots, or treat costs as bills.
+- With reviewed pins, Codex 0.159.3 reports a session snapshot (cached reads included in input), Claude Code 2.1.286/2.1.339 may report overall and per-model values with unknown scope, and OpenCode 2.2.0 may report steps (noncached input and visible output). A step subtotal is not a complete invocation. `zero_origin: unknown` indicates possible defaults. Costs preserve decimal strings with currency and basis. Unpinned and unknown versions do not inherit these interpretations.
+- Usage is limited to 16 models, 32 observations, 1024 step identities and 8192 serialized bytes. The metadata response is capped at 16384 bytes and reduced further for the transport budget. Check `usage.omitted` before interpreting details. Missing measurements do not change the result or cause a retry.
+
 ### Selecting an output contract
 
 `agents_capabilities` requires `run_start` and lists only granted profiles. `text`, `result_schema` and `native_output` describe configured output modes, not login, model availability or provider compatibility.
@@ -264,6 +276,36 @@ For a profile named `claude-json` configured with the schema below, submit:
 ```
 
 A `required` profile needs both `native_output: true` and the same schema. An `unavailable` profile rejects native requests. The runner reads `structured_output`, validates it again and returns the JSON as the existing output string. Missing structured output fails without falling back to text. The adapter and helper were tested with live Claude Code 2.1.339 on WSL2 x86_64 for a new session and an explicit resume with a simple object schema. Daemon REST/MCP native-mode tests use fixtures. This does not establish native support for the older version pinned in the shipped example.
+
+## Local operations
+
+Grant `operations_read` explicitly to a trusted operator. These authenticated GET paths are REST-only, not MCP tools. The scope does not grant run access. No query starts a probe, invokes a model or releases a reservation.
+
+| Path | Meaning |
+|---|---|
+| `/health/live` | Listener responds; not a backend check |
+| `/health/ready` | Shared service status and `accepting_runs`. A fresh failed preflight degrades status without blocking other profiles. Saturation is separate. Check the body, not just HTTP success. |
+| `/v1/operations/status` | Queued and claimed work, worker and outstanding limits, `workers_full` and `saturated` |
+| `/v1/operations/profiles` | Last preflight per profile, wall-clock `checked_ms`, reason, realm and workspace restrictions. Unchecked or stale (60 seconds) is `unknown`. A pass does not verify model access. |
+| `/v1/operations/quarantine` | Counts by primary restriction and affected profiles. A held workspace ID is not an exhaustive check of overlapping directories. Release remains offline. |
+
+Profile lists are bounded to 128 and the response budget; check `omitted`. Diagnostics do not guarantee admission or predict whether a specific session can resume.
+
+Linux host examples: [user service](examples/agent-runner-user.service) for an existing login, or [system service](examples/agent-runner.service) for a dedicated unprivileged account. Adapt the executable, config, HOME, PATH, state and working directories first. Provision the matching helper and login as that account, restrict credentials and SQLite to it, and run `doctor` in the same environment. Do not run two instances over one database or native state. Stop before changing credentials, CLI versions or ownership; update profile revisions and check again before restart.
+
+`KillMode=mixed` initially signals the daemon, allowing it to coordinate helper cleanup. Set `TimeoutStopSec` above the configured shutdown and cleanup budgets with margin. A forced cgroup kill can interrupt cleanup; inspect quarantine after restart. Verify both units with `systemd-analyze verify` (use `--user` for the user unit) and exercise stop, restart and forced termination on the target host before deployment. The examples are not validated deployments.
+
+## Optional input retention
+
+By default there is no automatic input deletion. To opt in for **new** runs, add this top-level setting (example durations, not defaults):
+
+```json
+{"retention":{"input_retention_ms":604800000,"request_digest_key_file":"secrets/request-digest.key","result_event_retention_ms":2592000000}}
+```
+
+Use a separate random 32-byte key encoded as 64 lowercase hex characters in a private regular file, relative to the config directory or absolute. Never reuse client secrets. Both durations are independent, positive and at most 3650 days. Expiration is measured from terminal finalization. Background maintenance clears the normalized input and manifest and removes the assembled prompt and context together after reservations, workspace uncertainty and charged delivery references are cleared. This is asynchronous logical removal, not a guarantee of physical deletion from SQLite, WAL, backups, CLI transcripts or providers. Results, events and delivery copies can contain input. Result expiry removes evidence too; shared skills and run references remain.
+
+Replay uses a versioned HMAC-SHA256 identity from admission onward. Same-key retries still return the original receipt; changed input conflicts. To disable enrollment, remove `input_retention_ms` **but keep the key file configured**. Existing policies and digest-based replay still apply. Back up and test restoration of the key with the matching database and ownership records before enabling deletion. A missing or wrong key or unsupported normalization version prevents service startup for enrolled records. Restore the original key; do not generate a replacement. In-place key rotation is not supported.
 
 ## Testing
 

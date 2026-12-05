@@ -28,6 +28,7 @@ impl CredentialSecret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
+    OperationsRead,
     RunStart,
     RunRead,
     RunCancel,
@@ -58,6 +59,13 @@ pub struct ExecutionProfile {
 }
 
 impl ExecutionProfile {
+    pub(crate) fn runtime(&self) -> &str {
+        &self.runtime
+    }
+    pub(crate) fn workspaces(&self) -> &HashSet<String> {
+        &self.workspaces
+    }
+
     /// Creates a profile that permits only the dummy runtime.
     pub fn dummy(
         id: impl Into<String>,
@@ -591,6 +599,29 @@ impl ClientAccessControl {
         )
     }
 
+    pub(crate) fn with_operator<T>(
+        &self,
+        client: &AuthenticatedClient,
+        operation: impl FnOnce(&HashMap<String, ExecutionProfile>) -> Result<T, AccessError>,
+    ) -> Result<T, AccessError> {
+        let registry = self.registry.read().map_err(|_| AccessError::Unavailable)?;
+        self.registration(&registry, client, &[Scope::OperationsRead])?;
+        operation(&registry.profiles)
+    }
+
+    pub(crate) fn with_run_reader<T>(
+        &self,
+        client: &AuthenticatedClient,
+        operation: impl FnOnce(&Namespace, &AccessLimits, bool) -> Result<T, AccessError>,
+    ) -> Result<T, AccessError> {
+        let registry = self.registry.read().map_err(|_| AccessError::Unavailable)?;
+        let registration = self.registration(&registry, client, &[Scope::RunRead])?;
+        operation(
+            &registration.namespace,
+            &self.limits,
+            registration.scopes.contains(&Scope::SkillRead),
+        )
+    }
     pub(crate) fn with_permissions<T>(
         &self,
         client: &AuthenticatedClient,

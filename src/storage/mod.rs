@@ -5,6 +5,8 @@ pub(crate) mod dispatch;
 pub(crate) mod evidence;
 pub(crate) mod hooks;
 pub(crate) mod inbox;
+pub(crate) mod inputs;
+mod observations;
 mod quarantine;
 mod queries;
 mod retention;

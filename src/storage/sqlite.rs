@@ -11,7 +11,7 @@ use super::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 10;
 const APPLICATION_ID: i64 = 0x41525353;
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     include_str!("../../migrations/0001_initial.sql"),
@@ -22,10 +22,13 @@ const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     include_str!("../../migrations/0006_workspace_coordination.sql"),
     include_str!("../../migrations/0007_process_identity.sql"),
     include_str!("../../migrations/0008_run_evidence.sql"),
+    include_str!("../../migrations/0009_run_observations.sql"),
+    include_str!("../../migrations/0010_input_retention.sql"),
 ];
 
 /// Owns a synchronous SQLite connection; async callers must avoid blocking their runtime.
 pub struct SqliteStore {
+    pub(super) input_policy: Option<super::inputs::InputPolicy>,
     pub(super) connection: Connection,
 }
 
@@ -38,7 +41,10 @@ impl SqliteStore {
     /// Opens a database without migration or writes for ownership-journal verification.
     pub(crate) fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            input_policy: None,
+        })
     }
 
     /// Opens an isolated in-memory store.
@@ -77,7 +83,11 @@ impl SqliteStore {
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
-        Ok(Self { connection })
+        connection.execute_batch("CREATE TEMP TABLE attempt_clock (attempt TEXT PRIMARY KEY, admitted INTEGER NOT NULL, claimed INTEGER) WITHOUT ROWID")?;
+        Ok(Self {
+            connection,
+            input_policy: None,
+        })
     }
 
     /// Creates a storage namespace without granting credentials or permissions.

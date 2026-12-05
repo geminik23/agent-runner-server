@@ -236,6 +236,17 @@ pub trait ExecutionBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Override to report optional measurements without changing the result or event contract.
+    fn execute_observed<'a>(
+        &'a self,
+        request: ExecutionRequest,
+        events: EventSink,
+        cancellation: CancellationToken,
+        _observations: crate::observations::Observations,
+    ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
+        self.execute(request, events, cancellation)
+    }
+
     fn execute<'a>(
         &'a self,
         request: ExecutionRequest,

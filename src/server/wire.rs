@@ -10,13 +10,14 @@ use crate::{
     storage::{ResultView, StorageError},
 };
 
-pub(crate) const TOOLS: [&str; 25] = [
+pub(crate) const TOOLS: [&str; 26] = [
     "agents_list",
     "agents_capabilities",
     "agents_start",
     "runs_get",
     "runs_result",
     "runs_evidence",
+    "runs_metadata",
     "runs_events",
     "runs_cancel",
     "skills_register",
@@ -41,7 +42,9 @@ pub(crate) const TOOLS: [&str; 25] = [
 pub(crate) fn required_scopes(name: &str) -> Option<&'static [Scope]> {
     match name {
         "agents_list" | "agents_start" | "agents_capabilities" => Some(&[Scope::RunStart]),
-        "runs_get" | "runs_result" | "runs_evidence" | "runs_events" => Some(&[Scope::RunRead]),
+        "runs_get" | "runs_result" | "runs_evidence" | "runs_metadata" | "runs_events" => {
+            Some(&[Scope::RunRead])
+        }
         "runs_cancel" => Some(&[Scope::RunCancel]),
         "skills_list" | "skills_get" | "skills_defaults" => Some(&[Scope::SkillRead]),
         "skills_register" | "skills_set_enabled" | "skills_set_defaults" => {
@@ -123,7 +126,7 @@ impl From<StorageError> for ApiError {
                 Self::new(StatusCode::TOO_MANY_REQUESTS, "delivery_quota")
             }
             StorageError::QueueFull => Self::new(StatusCode::TOO_MANY_REQUESTS, "queue_full"),
-            StorageError::InvalidInput("result limit" | "event limit") => {
+            StorageError::InvalidInput("result limit" | "event limit" | "metadata limit") => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "stored_data_limit")
             }
             StorageError::InvalidInput(_) => Self::invalid(),
@@ -202,6 +205,17 @@ pub(crate) async fn execute(
             Ok(
                 json!({"run_id": run.run_id, "state": run.state, "metadata": metadata(&run.metadata)}),
             )
+        }
+        "runs_metadata" => {
+            let a: RunArgs = serde_json::from_value(args).map_err(|_| ApiError::invalid())?;
+            handle
+                .get_metadata(
+                    client,
+                    &a.run_id,
+                    max_response_bytes.saturating_sub(2048) / 4,
+                )
+                .await?
+                .ok_or(ApiError::new(StatusCode::NOT_FOUND, "not_found"))
         }
         "runs_evidence" => {
             let a: RunArgs = serde_json::from_value(args).map_err(|_| ApiError::invalid())?;
