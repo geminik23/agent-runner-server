@@ -269,6 +269,15 @@ fn backend(wait: bool) -> Arc<WorkspaceBackend> {
 
 #[tokio::test]
 async fn distinct_new_sessions_in_distinct_workspaces_execute_concurrently() {
+    check_independent_runs(false).await;
+}
+
+#[tokio::test]
+async fn cancelling_one_parallel_run_does_not_stop_the_other_workspace() {
+    check_independent_runs(true).await;
+}
+
+async fn check_independent_runs(cancel_first: bool) {
     let temp = tempdir().unwrap();
     prepare_directories(temp.path());
     let access = access();
@@ -297,8 +306,14 @@ async fn distinct_new_sessions_in_distinct_workspaces_execute_concurrently() {
     let captured = backend.captured.lock().unwrap().clone();
     assert!(captured.contains(&temp.path().join("a").canonicalize().unwrap()));
     assert!(captured.contains(&temp.path().join("b").canonicalize().unwrap()));
+    if cancel_first {
+        service.cancel(&client, &a.run_id).await.unwrap();
+        assert_eq!(terminal(&service, &client, &a.run_id).await, "cancelled");
+    }
     backend.release.notify_waiters();
-    assert_eq!(terminal(&service, &client, &a.run_id).await, "succeeded");
+    if !cancel_first {
+        assert_eq!(terminal(&service, &client, &a.run_id).await, "succeeded");
+    }
     assert_eq!(terminal(&service, &client, &b.run_id).await, "succeeded");
     service.shutdown().await.unwrap();
 }

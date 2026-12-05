@@ -343,6 +343,66 @@ async fn start_fixture(root: &Path, port: u16) -> (ChildGuard, reqwest::Client, 
 }
 
 #[tokio::test]
+async fn unpinned_replay_preserves_metadata_when_another_profile_fails_preflight() {
+    let (temp, _cleanup, port, _) = isolated_fixture();
+    let file = temp.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    config["profiles"][0]["cli"]["version"]["expected_stdout"] = json!("wrong version");
+    config["profiles"][1]["cli"]["version"] = json!({"args":["--version"],"accept_any":true});
+    std::fs::write(file, serde_json::to_vec(&config).unwrap()).unwrap();
+    let (child, client, url, bearer) = start_fixture(temp.path(), port).await;
+    let bad = json!({"profile_id":"codex","workspace_id":"a","idempotency_key":"bad-pin","input":{"request":"fixture"}});
+    let rejected = rest_start(&client, &url, &bearer, &bad, 202).await;
+    let body = json!({"profile_id":"claude","workspace_id":"b","idempotency_key":"unpinned","input":{"request":"fixture"}});
+    let receipt = rest_start(&client, &url, &bearer, &body, 202).await;
+    let run = receipt["run_id"].as_str().unwrap();
+    wait_success(&client, &url, &bearer, run, "unpinned").await;
+    let args = json!({"run_id":run});
+    let meta = mcp(&client, &url, &bearer, "runs_metadata", args.clone()).await;
+    assert_eq!(meta["runtime"]["version_policy"], "accept_any");
+    assert_eq!(
+        meta["runtime"]["observed_version"],
+        example_profile("claude")["version"]["expected_stdout"]
+    );
+    assert_eq!(meta["usage"]["status"], "unavailable");
+    let result = mcp(&client, &url, &bearer, "runs_result", args.clone()).await;
+    let payload: Value = serde_json::from_str(result["data"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        payload["details"]["warnings"][0]["code"],
+        "cli_version_unpinned"
+    );
+    let replay = mcp(&client, &url, &bearer, "agents_start", body).await;
+    assert_eq!(replay["run_id"], run);
+    assert_eq!(replay["replay"], true);
+    assert_eq!(
+        mcp(&client, &url, &bearer, "runs_metadata", args).await,
+        meta
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("fake-claude.calls")).unwrap(),
+        b"x"
+    );
+
+    let failed = rejected["run_id"].as_str().unwrap();
+    wait_for_outcome(&client, &url, &bearer, failed, "bad-pin", "failed").await;
+    let evidence = mcp(
+        &client,
+        &url,
+        &bearer,
+        "runs_evidence",
+        json!({"run_id":failed}),
+    )
+    .await;
+    assert_eq!(evidence["evidence"]["dispatch"], "proven_unstarted");
+    assert_eq!(
+        evidence["evidence"]["error"]["code"],
+        "cli_version_mismatch"
+    );
+    assert!(!temp.path().join("fake-codex.calls").exists());
+    stop_live_daemon(child).await;
+}
+
+#[tokio::test]
 async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_providers() {
     let (temp, realm_cleanup, port, native_schema) = isolated_fixture();
     let created_anchors: Vec<_> = realm_cleanup
@@ -806,6 +866,17 @@ async fn rest_start(
 
 /// Waits for a live run to succeed and fails fast on any other terminal state.
 async fn wait_success(client: &reqwest::Client, url: &str, bearer: &str, run: &str, label: &str) {
+    wait_for_outcome(client, url, bearer, run, label, "succeeded").await;
+}
+
+async fn wait_for_outcome(
+    client: &reqwest::Client,
+    url: &str,
+    bearer: &str,
+    run: &str,
+    label: &str,
+    expected: &str,
+) {
     tokio::time::timeout(Duration::from_secs(110), async {
         loop {
             let response = client
@@ -817,13 +888,18 @@ async fn wait_success(client: &reqwest::Client, url: &str, bearer: &str, run: &s
             assert_eq!(response.status(), 200);
             let value: Value = response.json().await.unwrap();
             let state = value["state"].as_str().expect("run state");
-            if state == "succeeded" {
+            if [
+                "succeeded",
+                "failed",
+                "cancelled",
+                "timed_out",
+                "interrupted",
+            ]
+            .contains(&state)
+            {
+                assert_eq!(state, expected, "{label}");
                 break;
             }
-            assert!(
-                !["failed", "cancelled", "timed_out", "interrupted"].contains(&state),
-                "{label}: {state}"
-            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })

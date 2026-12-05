@@ -129,9 +129,23 @@ The dummy backend returns synthetic results without calling a model or requiring
 
 5. Start the server from an environment where the CLI is already signed in.
 
+### Using the installed CLI version
+
+The shipped examples pin exact versions. To try the installed CLI without editing those examples, replace the entire `cli.version` object in your local profile with:
+
+```json
+{
+  "args": ["--version"],
+  "accept_any": true
+}
+```
+
+Choose either `expected_stdout` or `accept_any: true` explicitly. Omitting both is invalid. With `accept_any`, the CLI must still pass the version probe, helper, platform and executable checks. A successful run reports `cli_version_unpinned`; this is not a compatibility guarantee. Use `doctor --profile <profile_id> --probe` before submitting work.
+
+Unpinned runs do not collect usage, even for a recognized version. Use a reviewed pin for usage observations or Claude native structured output. The `live_client` example supports `--accept-any-version` for a temporary unpinned copy and `--accept-installed-version` to pin the installed version for the test instead.
+
 Things to know:
 
-- Shipped profiles pin exact CLI versions; the helper version and platform are also checked before each launch. To deliberately accept another installed CLI version, replace `version.expected_stdout` with `"accept_any": true` in the `version` object. Runs then report the observed version as a `cli_version_unpinned` warning; accepting a version does not establish compatibility.
 - Profiles reject unsupported environment overrides at startup, such as `ANTHROPIC_*`, `OPENAI_*` or `OPENCODE_*` for the corresponding CLI. Supported native state locations can instead be selected through the trusted daemon environment (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `XDG_DATA_HOME`, respectively).
 - When you change a profile definition, change its `revision`. Existing sessions stay bound to the old revision and fail explicitly instead of resuming under different settings.
 - A native CLI state directory is owned by the first database that uses it. Keep using that database; do not delete the ownership records to start over.

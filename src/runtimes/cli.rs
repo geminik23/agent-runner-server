@@ -2254,7 +2254,7 @@ mod tests {
 
     #[tokio::test]
     async fn accept_any_runs_another_version_and_reports_it_as_a_warning() {
-        for kind in [CliKind::Codex, CliKind::Claude] {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
             let (temp, mut backend) = fixture(kind, false);
             backend.expected_version = None;
             let sink: EventSink = Arc::new(|_| Ok(()));
@@ -2729,6 +2729,14 @@ mod tests {
         assert!(no_forbidden_workspace_entries(
             &work,
             Some(&global),
+            &entries
+        ));
+        // An isolated CODEX_HOME does not exempt a different ancestor's personal configuration.
+        let isolated = temp.path().join("isolated").join(".codex");
+        std::fs::create_dir_all(&isolated).unwrap();
+        assert!(!no_forbidden_workspace_entries(
+            &work,
+            Some(&isolated),
             &entries
         ));
         std::fs::create_dir(work.join(".codex")).unwrap();
