@@ -2,6 +2,13 @@
 name = "agent-runner-server"
 version = "0.1.0"
 edition = "2024"
+authors = ["Jaemin Kim <geminik23@gmail.com>"]
+description = "Run local coding agents as durable, asynchronous jobs over REST and MCP."
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/geminik23/agent-runner-server"
+keywords = ["agents", "mcp", "rest", "cli", "automation"]
+categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
 
 [dependencies]
 tokio = { version = "=1.53.1", features = ["macros", "rt", "sync", "time", "net", "signal", "io-util", "process"] }
