@@ -405,20 +405,11 @@ async fn selected_validation_rejects_ambiguous_and_over_budget_backend_output() 
 }
 
 #[tokio::test]
-async fn legacy_v2_database_replays_the_original_normalized_request() {
+async fn reopened_database_replays_the_original_normalized_request() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("legacy.sqlite");
+    drop(agent_runner_server::storage::SqliteStore::open(&path).unwrap());
     let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0002_run_service.sql"))
-        .unwrap();
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 2).unwrap();
     connection.execute_batch("INSERT INTO namespaces (owner_id, client_id) VALUES ('owner', 'client'); INSERT INTO sessions (owner_id, client_id, session_id, runtime, state_realm, native_id, cleanup, disposition) VALUES ('owner', 'client', 'legacy_session', 'dummy', 'dummy', 'legacy_native', 'settled', 'reusable'); INSERT INTO service_sessions (owner_id, client_id, session_id, profile_id, profile_revision, workspace_id) VALUES ('owner', 'client', 'legacy_session', 'profile', 'profile_v1', 'workspace');").unwrap();
     let normalized = br#"{"profile_id":"profile","workspace_id":"workspace","session":{"mode":"new"},"input":{"request":"literal"},"idempotency_key":"legacy-key"}"#;
     let manifest = serde_json::to_vec(&json!({"version":1,"profile_revision":"profile_v1","prompt":"literal","runtime":"dummy","synthetic":true,"scenario":"success","state_realm":"dummy","resume":false})).unwrap();

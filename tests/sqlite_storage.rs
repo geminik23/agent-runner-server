@@ -326,226 +326,87 @@ fn completion_commit_failure_rolls_back_every_write() {
 }
 
 #[test]
-fn existing_version_two_database_preserves_skill_versions_and_adds_registry() {
+fn initial_schema_rejects_every_previous_lineage_version_without_rewriting_it() {
     let temp = tempdir().unwrap();
-    let path = temp.path().join("v2.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0002_run_service.sql"))
-        .unwrap();
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 2).unwrap();
-    connection
-        .execute(
-            "INSERT INTO namespaces (owner_id, client_id) VALUES ('owner', 'client-a')",
-            [],
-        )
-        .unwrap();
-    connection.execute("INSERT INTO skill_versions (owner_id, client_id, skill_id, version, markdown) VALUES ('owner', 'client-a', 'report', '1', 'original')", []).unwrap();
-    drop(connection);
-    let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(
-        store
-            .get_skill_version(&namespace("client-a"), &skill())
-            .unwrap()
-            .unwrap()
-            .markdown,
-        "original"
-    );
-    drop(store);
-    let connection = Connection::open(&path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 10);
-    let policy: (String, bool) = connection.query_row("SELECT required_capabilities, enabled FROM skill_policies WHERE skill_id = 'report' AND version = '1'", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-    assert_eq!(policy, ("[]".into(), true));
-}
-
-#[test]
-fn version_three_preserves_legacy_intents_without_enrolling_them_for_dispatch() {
-    let temp = tempdir().unwrap();
-    let path = temp.path().join("v3.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0002_run_service.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0003_skill_registry.sql"))
-        .unwrap();
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 3).unwrap();
-    connection.execute_batch("INSERT INTO namespaces VALUES ('owner', 'client-a');
-        INSERT INTO runs (owner_id,client_id,run_id,idempotency_key,normalized_request,manifest,runtime,synthetic,scenario,state) VALUES ('owner','client-a','legacy','key',X'01',X'02','dummy',1,'success','succeeded');
-        INSERT INTO events VALUES ('owner','client-a','legacy','event',0,'run.finished',X'03');
-        INSERT INTO hook_bindings VALUES ('owner','client-a','legacy','binding','old-hook','old-destination',X'04');
-        INSERT INTO delivery_intents VALUES ('owner','client-a','delivery','legacy','event','binding',X'0506','pending');").unwrap();
-    drop(connection);
-    let store = SqliteStore::open(&path).unwrap();
-    let deliveries = store
-        .get_deliveries(&namespace("client-a"), "legacy")
-        .unwrap();
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].payload, vec![5, 6]);
-    drop(store);
-    let connection = Connection::open(&path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    let enrolled: i64 = connection
-        .query_row("SELECT COUNT(*) FROM completion_delivery_jobs", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(version, 10);
-    assert_eq!(enrolled, 0);
-}
-
-#[test]
-fn version_four_results_are_preserved_without_retroactive_retention() {
-    let temp = tempdir().unwrap();
-    let path = temp.path().join("v4.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0002_run_service.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0003_skill_registry.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0004_completion_delivery.sql"))
-        .unwrap();
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 4).unwrap();
-    connection.execute_batch("INSERT INTO namespaces VALUES ('owner','client-a'); INSERT INTO runs (owner_id,client_id,run_id,idempotency_key,normalized_request,manifest,runtime,synthetic,scenario,state) VALUES ('owner','client-a','legacy','key',X'01',X'02','dummy',1,'success','succeeded'); INSERT INTO results VALUES ('owner','client-a','legacy','1',X'0102'); INSERT INTO events VALUES ('owner','client-a','legacy','event',0,'run.finished',X'03');").unwrap();
-    drop(connection);
-    let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(
-        store
-            .get_result(&namespace("client-a"), "legacy")
-            .unwrap()
-            .unwrap()
-            .payload,
-        vec![1, 2]
-    );
-    drop(store);
-    let connection = Connection::open(&path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    let policies: i64 = connection
-        .query_row("SELECT COUNT(*) FROM run_retention", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!((version, policies), (10, 0));
-}
-
-#[test]
-fn version_five_sessions_are_preserved_without_inventing_workspace_bindings() {
-    let temp = tempdir().unwrap();
-    let path = temp.path().join("v5.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    for migration in [
-        include_str!("../migrations/0001_initial.sql"),
-        include_str!("../migrations/0002_run_service.sql"),
-        include_str!("../migrations/0003_skill_registry.sql"),
-        include_str!("../migrations/0004_completion_delivery.sql"),
-        include_str!("../migrations/0005_run_retention.sql"),
-    ] {
-        connection.execute_batch(migration).unwrap();
+    for version in 1..=10 {
+        let path = temp.path().join(format!("old-{version}.sqlite"));
+        // Even an identical catalog with the old identifier is not a supported database.
+        drop(SqliteStore::open(&path).unwrap());
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "application_id", 0x41525353_i64)
+            .unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&path),
+            Err(StorageError::InvalidDatabase)
+        ));
+        assert_eq!(before, std::fs::read(&path).unwrap());
     }
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 5).unwrap();
-    connection.execute_batch("INSERT INTO namespaces VALUES ('owner','client-a'); INSERT INTO sessions(owner_id,client_id,session_id,runtime,state_realm,native_id) VALUES ('owner','client-a','legacy-session','dummy','dummy','native'); INSERT INTO service_sessions(owner_id,client_id,session_id,profile_id,profile_revision,workspace_id) VALUES ('owner','client-a','legacy-session','profile','v1','legacy-workspace');").unwrap();
-    drop(connection);
-    let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(
-        store
-            .get_session(&namespace("client-a"), "legacy-session")
-            .unwrap()
-            .unwrap()
-            .session
-            .native_id
-            .as_deref(),
-        Some("native")
-    );
-    drop(store);
-    let connection = Connection::open(&path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    let bindings: i64 = connection
-        .query_row("SELECT COUNT(*) FROM session_workspaces", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!((version, bindings), (10, 0));
 }
 
 #[test]
-fn existing_version_one_database_is_upgraded_without_losing_records() {
+fn initial_schema_rejects_drift_even_with_the_current_header() {
     let temp = tempdir().unwrap();
-    let path = temp.path().join("v1.sqlite");
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 1).unwrap();
-    connection
-        .execute(
-            "INSERT INTO namespaces (owner_id, client_id) VALUES ('owner', 'client-a')",
-            [],
-        )
-        .unwrap();
-    connection.execute("INSERT INTO skill_versions (owner_id, client_id, skill_id, version, markdown) VALUES ('owner', 'client-a', 'report', '1', 'preserved')", []).unwrap();
-    drop(connection);
-
-    let store = SqliteStore::open(&path).unwrap();
-    assert_eq!(
-        store
-            .get_skill_version(&namespace("client-a"), &skill())
-            .unwrap()
-            .unwrap()
-            .markdown,
-        "preserved"
-    );
-    drop(store);
-    let connection = Connection::open(&path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 10);
-    let created: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'service_jobs')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(created);
+    for (index,change) in [
+        "DROP TABLE input_retention",
+        "DROP INDEX one_terminal_event_per_run; CREATE INDEX one_terminal_event_per_run ON events(owner_id,client_id,run_id)",
+        "ALTER TABLE results DROP COLUMN evidence",
+        "DROP TRIGGER attempt_prompt_snapshots_immutable",
+        "CREATE TABLE unrelated (extra TEXT)",
+    ].iter().enumerate(){
+        let path=temp.path().join(format!("drift-{index}.sqlite"));
+        drop(SqliteStore::open(&path).unwrap());
+        let db=Connection::open(&path).unwrap();
+        db.execute_batch(change).unwrap();
+        assert!(matches!(SqliteStore::verify_schema(&db),Err(StorageError::InvalidDatabase)));
+        drop(db);
+        let before=std::fs::read(&path).unwrap();
+        assert!(matches!(SqliteStore::open(&path),Err(StorageError::InvalidDatabase)));
+        assert_eq!(before,std::fs::read(&path).unwrap());
+    }
 }
 
 #[test]
-fn migration_and_records_survive_reopening() {
+fn initial_schema_installs_once_and_passes_integrity_checks() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("empty.sqlite");
+    let empty = Connection::open(&path).unwrap();
+    assert!(SqliteStore::verify_schema(&empty).is_err());
+    drop(empty);
+    drop(SqliteStore::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0x41525331
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "integrity_check", |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert!(
+        !db.prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    SqliteStore::verify_schema(&db).unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    drop(SqliteStore::open(&path).unwrap());
+    assert_eq!(before, std::fs::read(&path).unwrap());
+}
+
+#[test]
+fn initial_schema_and_records_survive_reopening() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("storage.sqlite");
     let ns = namespace("client-a");
@@ -988,48 +849,22 @@ fn concurrent_admissions_share_one_idempotent_run() {
 }
 
 #[test]
-fn failed_evidence_migration_does_not_advance_schema_or_commit_partial_changes() {
-    let temp = tempdir().unwrap();
-    let path = temp.path().join("collision.sqlite");
-    drop(SqliteStore::open(&path).unwrap());
-    let db = Connection::open(&path).unwrap();
-    // Simulate a v6 database with a conflicting column. The preceding v7 migration must roll back too.
-    db.execute_batch("ALTER TABLE attempts DROP COLUMN process_start; ALTER TABLE attempts DROP COLUMN process_pid; PRAGMA user_version=6").unwrap();
-    assert!(matches!(
-        SqliteStore::open(&path),
-        Err(StorageError::Database(_))
-    ));
-    let v: i64 = db
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(v, 6);
-    let count: i64 = db
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('attempts') WHERE name LIKE 'process_%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0);
-}
-
-#[test]
 fn newer_schema_is_rejected_without_changing_it() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("storage.sqlite");
     drop(SqliteStore::open(&path).unwrap());
     let connection = Connection::open(&path).unwrap();
-    connection.pragma_update(None, "user_version", 11).unwrap();
+    connection.pragma_update(None, "user_version", 2).unwrap();
     drop(connection);
     assert!(matches!(
         SqliteStore::open(&path),
-        Err(StorageError::UnsupportedSchema(11))
+        Err(StorageError::UnsupportedSchema(2))
     ));
     let connection = Connection::open(&path).unwrap();
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 2);
 }
 
 #[test]
@@ -1431,34 +1266,4 @@ fn abandoning_refuses_unlaunched_or_bound_sessions() {
             .as_deref(),
         Some("run-2")
     );
-}
-
-#[test]
-fn version_six_database_gains_empty_process_identity_columns() {
-    let temp = tempdir().unwrap();
-    let path = temp.path().join("storage.sqlite");
-    drop(SqliteStore::open(&path).unwrap());
-    // Recreate the version six shape: the attempts table without the process identity columns.
-    let connection = Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "DROP TABLE input_retention; DROP TABLE run_observations; ALTER TABLE results DROP COLUMN evidence; ALTER TABLE attempts DROP COLUMN process_start; ALTER TABLE attempts DROP COLUMN process_pid;",
-        )
-        .unwrap();
-    connection.pragma_update(None, "user_version", 6).unwrap();
-    drop(connection);
-    drop(SqliteStore::open(&path).unwrap());
-    let connection = Connection::open(&path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 10);
-    let columns: Vec<String> = connection
-        .prepare("SELECT name FROM pragma_table_info('attempts') WHERE name LIKE 'process_%' ORDER BY name")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(columns, ["process_pid", "process_start"]);
 }

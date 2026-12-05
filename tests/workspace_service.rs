@@ -738,21 +738,8 @@ async fn ownership_directory_remains_bound_to_its_first_database() {
     let service = service(temp.path(), backend(false), access.clone()).await;
     service.shutdown().await.unwrap();
     let other_path = temp.path().join("another.sqlite");
-    let connection = rusqlite::Connection::open(&other_path).unwrap();
-    for migration in [
-        include_str!("../migrations/0001_initial.sql"),
-        include_str!("../migrations/0002_run_service.sql"),
-        include_str!("../migrations/0003_skill_registry.sql"),
-        include_str!("../migrations/0004_completion_delivery.sql"),
-        include_str!("../migrations/0005_run_retention.sql"),
-    ] {
-        connection.execute_batch(migration).unwrap();
-    }
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 5).unwrap();
-    drop(connection);
+    drop(SqliteStore::open(&other_path).unwrap());
+    let before = std::fs::read(&other_path).unwrap();
     let result = RunService::open_with_workspaces(
         &other_path,
         access,
@@ -772,11 +759,53 @@ async fn ownership_directory_remains_bound_to_its_first_database() {
         result,
         Err(agent_runner_server::application::ServiceError::InvalidConfiguration)
     ));
-    let connection = rusqlite::Connection::open(&other_path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(std::fs::read(&other_path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn incompatible_databases_are_rejected_before_ownership_or_recovery() {
+    for previous in [true, false] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        prepare_directories(root);
+        let database = root.join("runs.sqlite");
+        drop(SqliteStore::open(&database).unwrap());
+        let db = rusqlite::Connection::open(&database).unwrap();
+        if previous {
+            db.pragma_update(None, "application_id", 0x41525353_i64)
+                .unwrap();
+        } else {
+            db.execute_batch("DROP TRIGGER attempt_prompt_snapshots_immutable")
+                .unwrap();
+        }
+        drop(db);
+        let before = std::fs::read(&database).unwrap();
+        let backends = profiles(backend(false));
+        assert!(matches!(
+            Maintenance::open(&database, &backends, Some(config(root))),
+            Err(ServiceError::Storage(
+                agent_runner_server::storage::StorageError::InvalidDatabase
+            ))
+        ));
+        let result = RunService::open_with_workspaces(
+            &database,
+            access(),
+            backends,
+            limits(),
+            None,
+            None,
+            Some(config(root)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ServiceError::Storage(
+                agent_runner_server::storage::StorageError::InvalidDatabase
+            ))
+        ));
+        assert_eq!(std::fs::read_dir(root.join("owner")).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+    }
 }
 
 #[tokio::test]

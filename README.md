@@ -24,7 +24,9 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 - Prompts, skills and results are stored in SQLite in plaintext. Protect the database and its backups; model usage costs and data transmission follow the CLI/provider configuration.
 - Real MCP host integrations have not been validated. Webhook and Notion connectors are synthetic-test-only, not production integrations.
 
-**Database upgrade:** Opening a supported v1–v9 database for normal use migrates it atomically to v10. Stop the daemon and make a recoverable backup before upgrading. Older binaries reject v10. Back up the request digest key separately if configured. Keep workspace and native-state ownership records with their original database; rolling back only the database can lose launch history. Existing results are not reinterpreted or backfilled.
+**Database compatibility:** This build initializes an empty database with [one initial schema](migrations/0001_initial.sql) (`application_id=0x41525331`, `user_version=1`). It rejects the previous development databases (including the old v1) rather than migrating or resetting them. An existing database must match both identifiers and the stored application DDL. The schema may still change before release; a version number alone is not a compatibility guarantee.
+
+For a fresh setup, use a separate database, ownership directory and independently provisioned CLI state. Do not change SQLite headers or remove ownership records to force a reset. Preserve the original database, workspace and native-state ownership records, journals and any request digest key together. Use the matching earlier build for older data; rolling back only the database can lose launch history.
 
 ## Build
 
@@ -243,7 +245,7 @@ Use `runs_evidence` with `run_read` to inspect the outcome without downloading t
 
 Use `runs_metadata` with `run_read` in the run's namespace. This is a separate projection, not the `metadata` field on existing responses. It returns `run_id`, `state`, `recorded`, `profile`, `workspace`, `runtime`, `timing` and `usage`. Only callers with `skill_read` can see ordered `skills` references. There are no prompts, paths, native session IDs or raw vendor events. Use short nonsecret revision and skill labels. Labels outside the safe character set or over 128 bytes may be withheld. `skills_omitted` signals omitted references to an authorized caller.
 
-- `recorded: false` means there is no observation record, including pre-v9 runs. No current settings are substituted. A new run exposes pinned references before completion; terminal measurements are not live counters. The projection survives result and input expiry.
+- `recorded: false` means there is no observation record. No current settings are substituted. A new run exposes pinned references before completion; terminal measurements are not live counters. The projection survives result and input expiry.
 - `runtime.observed_version` comes from the successful execution-side check, not a query-time probe. It may be null for unrecognized version formats. `version_policy` distinguishes `pinned` and `accept_any` when observed.
 - `queue_ms` measures admission to claim, `preparation_ms` claim to backend handoff, and `total_ms` admission to finalization inside the terminal transaction, excluding its commit. `execution_ms` and `cleanup_ms` use helper marker receipt and settled collection, not exact OS event timestamps or model latency. Missing boundaries, including across restarts, are null, not zero. These intervals need not sum to the total.
 - `usage` is null without a recorded sample or capability decision. `unsupported` means the backend has no collector, `unavailable` means no trusted report, `partial` means incomplete or differently scoped observations, and `complete` requires verified invocation coverage. Only `usage.invocation` is attributable as a run total. Do not add it to `observations`, sum model breakdowns with overall totals, subtract session snapshots, or treat costs as bills.
@@ -321,7 +323,7 @@ For the Linux adapter-only native Claude test, build `agent-runner-cli-helper` f
 cargo test --locked --lib runtimes::cli::tests::live_claude_native_output_and_resume -- --exact --ignored --nocapture
 ```
 
-`examples/live_client` drives a real daemon through scenario files (`cargo run --example live_client -- plan all` shows the steps without starting anything).
+`examples/live_client` drives a real daemon through scenario files (`cargo run --example live_client -- plan all` shows the steps without starting anything). Its database checks require an existing, compatible test database. A passing `doctor --probe` verifies neither database compatibility nor permission to reuse a CLI state directory.
 
 ## License
 

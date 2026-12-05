@@ -61,7 +61,7 @@ fn success() -> Candidate {
 }
 
 #[test]
-fn evidence_is_atomic_bounded_and_original_across_recovery_and_migration() {
+fn evidence_is_atomic_bounded_and_original_across_recovery_and_reopen() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("evidence.sqlite");
     let mut store = SqliteStore::open(&path).unwrap();
@@ -99,9 +99,10 @@ fn evidence_is_atomic_bounded_and_original_across_recovery_and_migration() {
         .unwrap()
         .unwrap()
         .payload;
+    // A stored result may have no evidence. Never infer it from the payload.
     store
         .connection
-        .execute_batch("DROP TABLE input_retention; DROP TABLE run_observations; ALTER TABLE results DROP COLUMN evidence; PRAGMA user_version=7")
+        .execute("UPDATE results SET evidence=NULL", [])
         .unwrap();
     drop(store);
     let store = SqliteStore::open(&path).unwrap();
@@ -2605,7 +2606,7 @@ fn input_expiration_waits_for_delivery_and_quarantine() {
 }
 
 #[test]
-fn migration_from_eight_preserves_bytes_and_rolls_back_on_collision() {
+fn reopening_without_observations_preserves_bytes_and_does_not_enroll_old_runs() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("old");
     let mut db = SqliteStore::open(&path).unwrap();
@@ -2616,19 +2617,9 @@ fn migration_from_eight_preserves_bytes_and_rolls_back_on_collision() {
     db.service_finish(&job, &success(), 1002, 1024).unwrap();
     let result = db.get_result(&a.namespace, &job.run_id).unwrap().unwrap();
     db.connection
-        .execute_batch("DROP TABLE run_observations; PRAGMA user_version=8")
+        .execute("DELETE FROM run_observations", [])
         .unwrap();
     drop(db);
-    assert!(SqliteStore::open(&path).is_err());
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(
-        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
-            .unwrap(),
-        8
-    );
-    assert!(conn.prepare("SELECT * FROM run_observations").is_err());
-    conn.execute_batch("DROP TABLE input_retention").unwrap();
-    drop(conn);
     let mut db = SqliteStore::open(&path).unwrap();
     db.configure_inputs(Some(input_policy(Some(1)))).unwrap();
     db.run_retention_maintenance(20000).unwrap();
@@ -2766,4 +2757,35 @@ fn digest_is_separated_by_namespace_and_not_recomputed_on_replay() {
             .unwrap(),
         2
     );
+}
+
+#[test]
+fn initial_schema_enforces_attempt_result_and_terminal_constraints() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let mut input = admission("schema-boundaries");
+    input.manifest = br#"{"version":2}"#.to_vec();
+    store.service_admit(&input).unwrap();
+    let job = store.service_claim(1_000).unwrap().unwrap();
+    store
+        .service_prepare_prompt(&job, "fixture", 4096, input.skill_bounds, 1_001)
+        .unwrap()
+        .unwrap();
+    store.service_launch(&job, 1_002).unwrap();
+    store.service_finish(&job, &success(), 1_003, 1024).unwrap();
+    for sql in [
+        "UPDATE attempts SET process_pid=42",
+        "UPDATE attempts SET process_pid=1,process_start='invalid'",
+        "UPDATE results SET evidence=zeroblob(2049)",
+        "UPDATE run_observations SET terminal=zeroblob(16385)",
+        "UPDATE attempt_prompt_snapshots SET prompt=X'00'",
+        "INSERT INTO events SELECT owner_id,client_id,run_id,'second-finish',999,'run.finished',X'' FROM runs",
+    ] {
+        let error = store.connection.execute(sql, []).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(store.connection.execute("INSERT INTO events SELECT owner_id,client_id,run_id,'other',999,'other',X'' FROM runs",[]).unwrap(),1);
 }

@@ -50,28 +50,49 @@ fn account_home() -> PathBuf {
     .unwrap()
 }
 
-fn native_owner_record(state: &Path, owner_root: &Path) -> std::io::Result<PathBuf> {
+// A restored directory may have a new inode while its path still belongs to an earlier database.
+fn native_owner_records(state: &Path, owner_root: &Path) -> std::io::Result<[PathBuf; 2]> {
     let metadata = std::fs::metadata(state)?;
-    Ok(owner_root
+    let inode = owner_root
         .join(".agent-runner-server-realms")
         .join(format!("i{:x}-{:x}", metadata.dev(), metadata.ino()))
-        .join("owner.json"))
+        .join("owner.json");
+    let mut path = state
+        .parent()
+        .expect("state parent")
+        .join(".agent-runner-server-realms");
+    for chunk in state
+        .file_name()
+        .expect("state name")
+        .as_encoded_bytes()
+        .chunks(80)
+    {
+        let suffix: String = chunk.iter().map(|byte| format!("{byte:02x}")).collect();
+        path.push(format!("r{suffix}"));
+    }
+    Ok([inode, path.join("owner.json")])
 }
 
 #[test]
 fn native_owner_preflight_recognizes_existing_records_without_modifying_them() {
     let temp = tempdir().unwrap();
     private_dir(&temp.path().join("state"));
-    let owner = native_owner_record(&temp.path().join("state"), temp.path()).unwrap();
-    assert!(!owner.exists());
-    std::fs::create_dir_all(owner.parent().unwrap()).unwrap();
-    std::fs::write(&owner, b"existing owner").unwrap();
-    assert!(
-        native_owner_record(&temp.path().join("state"), temp.path())
-            .unwrap()
-            .exists()
-    );
-    assert_eq!(std::fs::read(&owner).unwrap(), b"existing owner");
+    let state = temp.path().join("state");
+    let [inode, path] = native_owner_records(&state, temp.path()).unwrap();
+    assert!(path.ends_with("r7374617465/owner.json"));
+    for owner in [&path, &inode] {
+        assert!(!owner.try_exists().unwrap());
+        std::fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        std::fs::write(owner, b"existing owner").unwrap();
+        assert!(
+            native_owner_records(&state, temp.path())
+                .unwrap()
+                .iter()
+                .any(|p| p.try_exists().unwrap())
+        );
+        assert_eq!(std::fs::read(owner).unwrap(), b"existing owner");
+        std::fs::remove_file(owner).unwrap();
+    }
 }
 
 struct RealmCleanup {
@@ -185,8 +206,7 @@ fn cli_fixture(path: &Path, version: &str, default_id: &str, transcript: &str, o
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-#[tokio::test]
-async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_providers() {
+fn isolated_fixture() -> (tempfile::TempDir, RealmCleanup, u16, Value) {
     const ID: &str = "12345678-1234-4234-8234-123456789abc";
     let temp = tempdir().unwrap();
     for name in ["home", "owner", "a", "b"] {
@@ -196,11 +216,6 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
         private_dir(&temp.path().join("home").join(name));
     }
     let realm_cleanup = RealmCleanup::new(temp.path());
-    let created_anchors: Vec<_> = realm_cleanup
-        .directories
-        .iter()
-        .map(|(path, _, _)| path.clone())
-        .collect();
     cli_fixture(
         &temp.path().join("fake-codex"),
         example_profile("codex")["version"]["expected_stdout"]
@@ -276,13 +291,23 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
     });
     let config = temp.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_agent-runner-server"))
+    (temp, realm_cleanup, port, native_schema)
+}
+
+fn isolated_command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agent-runner-server"));
+    command
         .arg("--config")
-        .arg(&config)
+        .arg(root.join("config.json"))
         .env_clear()
-        .env("HOME", temp.path().join("home"))
+        .env("HOME", root.join("home"))
         .env("PATH", "/usr/bin:/bin")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    command
+}
+
+async fn start_fixture(root: &Path, port: u16) -> (ChildGuard, reqwest::Client, String, String) {
+    let child = isolated_command(root)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -314,6 +339,18 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
     })
     .await
     .expect("fixture server readiness");
+    (child, client, url, bearer)
+}
+
+#[tokio::test]
+async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_providers() {
+    let (temp, realm_cleanup, port, native_schema) = isolated_fixture();
+    let created_anchors: Vec<_> = realm_cleanup
+        .directories
+        .iter()
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    let (child, client, url, bearer) = start_fixture(temp.path(), port).await;
     for (profile, workspace) in [("codex", "a"), ("claude", "b")] {
         let mut session = json!({"mode":"new"});
         for turn in ["new", "resume"] {
@@ -605,22 +642,115 @@ async fn configured_cli_profiles_use_real_server_and_owned_state_without_live_pr
             .contains("backend_compatibility_unavailable")
     );
     assert!(!view.to_string().contains("fake-native"));
-    // SAFETY: The PID belongs to the child spawned by this test and SIGTERM requests its graceful shutdown.
-    assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
-    let status = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                break status;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("fixture server shutdown");
-    assert!(status.success());
-    drop(child);
+    stop_live_daemon(child).await;
     drop(realm_cleanup);
     assert!(created_anchors.iter().all(|path| !path.exists()));
+}
+
+#[tokio::test]
+async fn helper_cleans_up_a_running_fixture_on_stop_and_daemon_loss() {
+    for (crash, cooperative) in [(false, true), (false, false), (true, false)] {
+        let (temp, _anchors, port, _) = isolated_fixture();
+        let root = temp.path();
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo '2.1.286 (Claude Code)'; exit 0; fi
+cat >/dev/null
+sleep 30 &
+child=$!
+trap '' INT
+printf '%s %s\n' "$$" "$child" >> "$0.started"
+wait
+"#;
+        // Background shell jobs ignore SIGINT. Only the cooperative fixture stops its child on request.
+        let script = if cooperative {
+            script.replace(
+                "trap '' INT",
+                r#"trap 'kill -TERM "$child"; wait "$child"; exit 130' INT"#,
+            )
+        } else {
+            script.to_owned()
+        };
+        std::fs::write(root.join("fake-claude"), script).unwrap();
+        let probe = isolated_command(root)
+            .args(["doctor", "--probe", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stdout)
+        );
+        assert!(!root.join("runs.sqlite").exists());
+        let (mut child, client, url, bearer) = start_fixture(root, port).await;
+        let body = json!({"profile_id":"claude","workspace_id":"b","input":{"request":"fixture"},"idempotency_key":"interrupted"});
+        let receipt = rest_start(&client, &url, &bearer, &body, 202).await;
+        let marker = root.join("fake-claude.started");
+        let started = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(s) = std::fs::read_to_string(&marker)
+                    && s.ends_with('\n')
+                {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture and its descendant must both start");
+        let processes: Vec<_> = started
+            .split_whitespace()
+            .map(|p| PathBuf::from(format!("/proc/{}", p.parse::<u32>().unwrap())))
+            .collect();
+        assert_eq!(processes.len(), 2);
+        assert!(processes.iter().all(|p| p.exists()));
+        if crash {
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+        } else {
+            stop_live_daemon(child).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while processes.iter().any(|p| p.exists()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("helper must reap both fixture processes");
+        let (restarted, client, url, bearer) = start_fixture(root, port).await;
+        let replay = rest_start(&client, &url, &bearer, &body, 200).await;
+        assert_eq!(replay["run_id"], receipt["run_id"]);
+        assert_eq!(replay["replay"], true);
+        let view = mcp(
+            &client,
+            &url,
+            &bearer,
+            "runs_evidence",
+            json!({"run_id":receipt["run_id"]}),
+        )
+        .await;
+        assert_eq!(view["state"], "interrupted");
+        assert_eq!(
+            view["evidence"]["cleanup"],
+            if cooperative { "settled" } else { "uncertain" },
+            "crash={crash}, cooperative={cooperative}"
+        );
+        let summary: Value = client
+            .get(format!("{url}/v1/operations/quarantine"))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            summary["counts"][if cooperative { "session_only" } else { "realm" }],
+            1,
+            "{summary}"
+        );
+        stop_live_daemon(restarted).await;
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), started);
+    }
 }
 
 /// Calls one MCP tool and returns its structured content after rejecting transport and tool errors.
@@ -987,6 +1117,13 @@ fn existing_live_root() -> PathBuf {
             & 0o077,
         0
     );
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("runs.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    agent_runner_server::storage::SqliteStore::verify_schema(&db)
+        .expect("retained database must match this build before any live setup");
     root
 }
 
@@ -1017,11 +1154,12 @@ async fn approved_real_cli_daemon_rest_mcp_and_owner_integration() {
             .unwrap_or_else(|| home.join(default))
             .canonicalize()
             .expect("CLI state directory");
-        let owner = native_owner_record(&state, &account_home()).expect("native owner path");
-        assert!(
-            !owner.exists(),
-            "{name}: native state already has an owner; use its existing database instead"
-        );
+        for owner in native_owner_records(&state, &account_home()).expect("native owner paths") {
+            assert!(
+                !owner.try_exists().expect("inspect native state ownership"),
+                "{name}: native state already has an owner; use a separate authenticated test state"
+            );
+        }
     }
     let root = tempfile::Builder::new()
         .prefix("real-daemon-")

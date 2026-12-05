@@ -843,13 +843,14 @@ async fn input_policy_is_opt_in_and_uses_a_dedicated_key() {
     value["retention"] = json!({"request_digest_key_file":"digest"});
     write_config(&config, &value);
     fs::write(root.join("digest"), "52".repeat(32)).unwrap();
-    assert!(
-        PreparedServer::load(&config)
-            .unwrap()
-            .start()
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        PreparedServer::load(&config).unwrap().start().await,
+        Err(agent_runner_server::server::ServerError::Service(
+            agent_runner_server::application::ServiceError::Storage(
+                agent_runner_server::storage::StorageError::InvalidState
+            )
+        ))
+    ));
     fs::write(root.join("digest"), "51".repeat(32)).unwrap();
     let server = PreparedServer::load(&config)
         .unwrap()
