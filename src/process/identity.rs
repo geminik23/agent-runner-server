@@ -940,6 +940,106 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_before_go_and_runtime_shutdown_both_release_child_identity() {
+        use std::os::fd::AsFd;
+        use std::sync::Mutex;
+
+        static CANCEL: Mutex<Option<CancellationToken>> = Mutex::new(None);
+        static BEFORE_GO: Mutex<Option<std::os::fd::OwnedFd>> = Mutex::new(None);
+        fn cancel_before_go(group: &OwnedGroup) -> Result<(), io::ErrorKind> {
+            group.probe()?;
+            *BEFORE_GO.lock().unwrap() = Some(group.fd.as_ref().unwrap().try_clone().unwrap());
+            CANCEL.lock().unwrap().take().unwrap().cancel();
+            Ok(())
+        }
+
+        for before_go in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("executed");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let fd = runtime.block_on(async {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["--exact", "process::identity::tests::marker_fixture"])
+                    .env_clear()
+                    .env("AGENT_RUNNER_IDENTITY_MARKER", &marker)
+                    .env("AGENT_RUNNER_IDENTITY_SLEEP", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                command.as_std_mut().process_group(0);
+                let token = CancellationToken::new();
+                if before_go {
+                    *CANCEL.lock().unwrap() = Some(token.clone());
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let result = spawn_checked(
+                    command,
+                    &token,
+                    &CancellationToken::new(),
+                    deadline,
+                    Duration::from_secs(3),
+                    Duration::from_secs(1),
+                    LaunchPolicy {
+                        probe: if before_go {
+                            cancel_before_go
+                        } else {
+                            OwnedGroup::probe
+                        },
+                        spawn: Command::spawn,
+                        diagnosis: None,
+                    },
+                )
+                .await;
+                if before_go {
+                    assert!(matches!(
+                        result,
+                        Err(ProcessError::StartedUnsettled {
+                            kind: io::ErrorKind::Interrupted,
+                            ..
+                        })
+                    ));
+                    return BEFORE_GO.lock().unwrap().take().unwrap();
+                }
+                let (child, group, _) = result.unwrap();
+                let fd = group.fd.as_ref().unwrap().try_clone().unwrap();
+                // Shutdown, not explicit cancellation, drops the live task and its cleanup permit.
+                tokio::spawn(async move {
+                    let _owned = (child, group);
+                    std::future::pending::<()>().await;
+                });
+                tokio::time::timeout_at(deadline, async {
+                    while !marker.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                fd
+            });
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            // Observe without competing with the reaper or relying on a reusable numeric PID.
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                use rustix::process::{WaitId, WaitIdOptions, waitid};
+                match waitid(
+                    WaitId::PidFd(fd.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+                ) {
+                    Err(rustix::io::Errno::CHILD) => break,
+                    Ok(_) => assert!(std::time::Instant::now() < until, "child not reaped"),
+                    Err(error) => panic!("unexpected wait error: {error}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(marker.exists(), !before_go);
+        }
+    }
+
+    #[test]
     fn observe_exit_before_draining_and_reaping_leader() {
         use rustix::process::{WaitId, WaitIdOptions, waitid};
         use std::io::Read;

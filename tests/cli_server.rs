@@ -927,7 +927,9 @@ async fn helper_cleans_up_a_running_fixture_on_stop_and_daemon_loss() {
         let file = root.join("config.json");
         let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         config["resource_groups"] = json!([{"id":"pool","max_concurrent":1}]);
+        config["profiles"][0]["resource_group"] = json!("pool");
         config["profiles"][1]["resource_group"] = json!("pool");
+        config["run"]["queue_timeout_ms"] = json!(1000);
         std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
         let script = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.286 (Claude Code)'; exit 0; fi
@@ -1042,6 +1044,30 @@ wait
             .unwrap();
         assert_eq!(profile["capacity"]["full"], !cooperative);
         assert_eq!(profile["capacity"]["quarantined"], u64::from(!cooperative));
+        // A distinct realm and workspace leave only the recovered group reservation in contention.
+        let next = json!({"profile_id":"codex","workspace_id":"a","input":{"request":"fixture"},"idempotency_key":"after-restart"});
+        let second = rest_start(&client, &url, &bearer, &next, 202).await;
+        let run = second["run_id"].as_str().unwrap();
+        if cooperative {
+            wait_success(&client, &url, &bearer, run, "released group").await;
+        } else {
+            wait_for_outcome(&client, &url, &bearer, run, "held group", "timed_out").await;
+            let evidence = mcp(
+                &client,
+                &url,
+                &bearer,
+                "runs_evidence",
+                json!({"run_id":run}),
+            )
+            .await;
+            assert_eq!(evidence["evidence"]["phase"], "queue");
+            assert_eq!(evidence["evidence"]["dispatch"], "proven_unstarted");
+            assert!(!root.join("fake-codex.calls").exists());
+        }
+        assert_eq!(
+            rest_start(&client, &url, &bearer, &next, 200).await["run_id"],
+            run
+        );
         stop_live_daemon(restarted).await;
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), started);
     }

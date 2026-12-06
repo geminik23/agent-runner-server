@@ -174,7 +174,17 @@ pub(crate) struct Summary {
 }
 impl SqliteStore {
     pub(crate) fn occupancy(&self) -> Result<(usize, usize), StorageError> {
-        Ok(self.connection.query_row("SELECT count(*) FILTER(WHERE r.state='queued'), count(*) FILTER(WHERE r.state!='queued') FROM service_jobs j JOIN runs r USING(owner_id,client_id,run_id) WHERE r.state IN ('queued','preparing','running','validating')",[],|r|Ok((r.get(0)?,r.get(1)?)))?)
+        let (queued, active): (i64, i64) = self.connection.query_row(
+            "SELECT count(*) FILTER(WHERE r.state='queued'), count(*) FILTER(WHERE r.state!='queued')
+             FROM service_jobs j JOIN runs r USING(owner_id,client_id,run_id)
+             WHERE r.state IN ('queued','preparing','running','validating')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            usize::try_from(queued).map_err(|_| StorageError::InvalidState)?,
+            usize::try_from(active).map_err(|_| StorageError::InvalidState)?,
+        ))
     }
     /// Project only blocking scope. Do not fetch process records, native identifiers or paths.
     pub(crate) fn quarantine_summary(&self) -> Result<Summary, StorageError> {

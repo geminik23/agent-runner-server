@@ -16,7 +16,7 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 
 ## Requirements and current limits
 
-- Rust 2024 edition toolchain. The pinned dependency set is in `Cargo.lock`.
+- Building from source requires Rust 1.89 or later (edition 2024) and a C compiler for bundled SQLite. Use `--locked` for the tested dependency set.
 - CLI backends currently require Linux with `pidfd_open`, `waitid(P_PIDFD)` and `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9 or a backport). The host security policy must allow these operations. A running daemon or a successful dummy run does not establish CLI compatibility: the supervisor checks group signaling before allowing execution, including version probes.
 - The validated CLI examples target WSL2 x86_64. [claude-linux.json](examples/cli-profiles/claude-linux.json) is a starting point for other x86_64 Linux hosts, not a validated deployment. It keeps the Claude version pin and tool restrictions but drops the WSL2 release-name check. Register it under a separate profile ID and revision. Changing the profile or relaxing the CLI version check cannot supply a missing kernel feature.
 - The CLI must already be authenticated; the server does not log in for you. Shipped CLI profiles are restricted to read-only analysis, not code modification.
@@ -35,6 +35,8 @@ cargo build --locked --release
 ```
 
 This produces `agent-runner-server` and `agent-runner-cli-helper` in `target/release/` by default. If you configured a different Cargo target directory, use that location in the commands below. The helper is only needed for CLI profiles.
+
+To install both binaries from a checkout or an unpacked crate, run `cargo install --locked --path . --root <prefix>` with your chosen installation directory. Use `<prefix>/bin/agent-runner-server` instead of `target/release/agent-runner-server` below and set `helper_program` to the absolute path of the matching installed helper. Cargo does not install the example profiles or service units into the prefix. Take those from the same source version and adapt their paths before use.
 
 ## Quick start with the dummy backend
 
