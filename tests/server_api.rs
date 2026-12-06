@@ -98,6 +98,14 @@ impl Fixture {
         ];
         let entries = [
             ClientRegistration::new(
+                "operator",
+                CredentialSecret::new([98; 32]),
+                namespace.clone(),
+                [Scope::OperationsRead],
+                [],
+            )
+            .with_generation("operator_v1"),
+            ClientRegistration::new(
                 "full",
                 CredentialSecret::new([7; 32]),
                 namespace.clone(),
@@ -528,6 +536,11 @@ async fn skill_snapshot_is_pinned_before_ack_and_replay_ignores_changed_defaults
             .unwrap()
             .status(),
         200
+    );
+    let pinned = f.tool("runs_metadata", json!({"run_id":id}), &admin).await;
+    assert_eq!(
+        pinned["result"]["structuredContent"]["skills"],
+        json!([one])
     );
     let replay = f.tool("agents_start", request.clone(), &admin).await;
     assert_eq!(replay["result"]["structuredContent"]["run_id"], id);
@@ -1232,12 +1245,14 @@ async fn modern_discovery_tools_and_cross_transport_replay_execute_once() {
     );
     assert_eq!(d["result"]["capabilities"], json!({"tools":{}}));
     let list = f.modern(&rpc("tools/list", json!({}), true), &full).await;
-    assert_eq!(
-        payload(list).await["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        6
+    let discovery = payload(list).await;
+    let tools = discovery["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    assert!(tools.iter().any(|t| t["name"] == "runs_metadata"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| !t["name"].as_str().unwrap().starts_with("operations"))
     );
     let profiles = f.tool("agents_list", json!({}), &full).await;
     assert_eq!(
@@ -1315,7 +1330,7 @@ async fn sdk_client_discovers_calls_and_replays_across_real_http() {
         )
         .await
         .unwrap();
-    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 6);
+    assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 9);
     let args = start("sdk-client").as_object().unwrap().clone();
     let result = client
         .call_tool(CallToolRequestParams::new("agents_start").with_arguments(args))
@@ -1478,12 +1493,14 @@ async fn scopes_namespace_revocation_and_client_info_do_not_establish_identity()
     assert_eq!(r.status(), 404);
     let read = token("read", 9);
     let r = f.modern(&rpc("tools/list", json!({}), true), &read).await;
-    assert_eq!(
-        payload(r).await["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
+    let discovery = payload(r).await;
+    let tools = discovery["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    assert!(tools.iter().any(|t| t["name"] == "runs_metadata"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| !t["name"].as_str().unwrap().starts_with("operations"))
     );
     assert_eq!(
         f.modern(
@@ -1682,6 +1699,12 @@ async fn pending_pagination_explicit_cancel_and_failed_run_are_normal_read_resul
     let r = f.tool("runs_result", json!({"run_id":id}), &full).await;
     assert_eq!(r["result"]["structuredContent"]["availability"], "pending");
     assert_eq!(r["result"]["isError"], false);
+    let evidence = f.tool("runs_evidence", json!({"run_id":id}), &full).await;
+    assert_eq!(
+        evidence["result"]["structuredContent"]["availability"],
+        "pending"
+    );
+    assert!(evidence["result"]["structuredContent"]["evidence"].is_null());
     let r = f
         .client
         .get(format!("{}/v1/runs/{id}/events?limit=1", f.url))
@@ -2404,6 +2427,26 @@ async fn replay_after_profile_revision_change_keeps_the_original_run_across_tran
         .unwrap();
     assert_eq!(r.status(), 200);
     let replay = payload(r).await;
+    let meta = payload(
+        client
+            .get(format!("{url}/v1/runs/{run_id}/metadata"))
+            .bearer_auth(&full)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(meta["profile"]["revision"], "profile_v1");
+    let ops = payload(
+        client
+            .get(format!("{url}/v1/operations/profiles"))
+            .bearer_auth(token("operator", 98))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ops["profiles"][1]["reason"], "unchecked");
     assert_eq!(replay["run_id"], run_id);
     assert_eq!(replay["replay"], true);
     assert_eq!(backend.captured_inputs().len(), 1);
@@ -2710,6 +2753,120 @@ async fn continuously_dripping_headers_cannot_hold_a_connection_forever() {
 }
 
 #[tokio::test]
+async fn output_capabilities_use_start_grants_and_omit_operator_settings() {
+    let f = Fixture::new(DummyScenario::Success).await;
+    let start = token("start", 8);
+    let url = format!("{}/v1/agents/capabilities", f.url);
+    assert_eq!(
+        f.client
+            .get(&url)
+            .bearer_auth(token("read", 9))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let view = payload(f.client.get(&url).bearer_auth(&start).send().await.unwrap()).await;
+    assert_eq!(
+        view,
+        json!({"profiles":[{"profile_id":"profile","runtime":"dummy","text":true,"result_schema":true,"native_output":"unavailable"}]})
+    );
+    assert_eq!(
+        f.tool("agents_capabilities", json!({}), &start).await["result"]["structuredContent"],
+        view
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn metadata_is_scoped_stable_and_distinct_from_results() {
+    let f = Fixture::new(DummyScenario::Success).await;
+    let full = token("full", 7);
+    let receipt = payload(
+        f.post("/v1/runs", &start("meta"), &full)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id = receipt["run_id"].as_str().unwrap();
+    f.wait_terminal(id).await;
+    let get = |cred: String| {
+        f.client
+            .get(format!("{}/v1/runs/{id}/metadata", f.url))
+            .bearer_auth(cred)
+            .send()
+    };
+    assert_eq!(get(token("start", 8)).await.unwrap().status(), 403);
+    assert_eq!(get(token("other", 10)).await.unwrap().status(), 404);
+    let view = payload(get(token("read", 9)).await.unwrap()).await;
+    assert_eq!(view["usage"]["status"], "unsupported");
+    assert_eq!(view["runtime"]["name"], "dummy");
+    for key in ["queue_ms", "preparation_ms", "total_ms"] {
+        assert!(view["timing"][key].is_u64(), "{view}");
+    }
+    assert!(view.get("skills").is_none());
+    assert_eq!(
+        payload(get(token("skill_admin", 12)).await.unwrap()).await["skills"],
+        json!([])
+    );
+    let replay = payload(
+        f.post("/v1/runs", &start("meta"), &full)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(replay["replay"], true);
+    assert_eq!(
+        f.tool("runs_metadata", json!({"run_id":id}), &full).await["result"]["structuredContent"],
+        view
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn evidence_is_scoped_consistent_and_excludes_output() {
+    let f = Fixture::new(DummyScenario::PartialWarnings).await;
+    let full = token("full", 7);
+    let receipt = payload(
+        f.post("/v1/runs", &start("facts"), &full)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id = receipt["run_id"].as_str().unwrap();
+    f.wait_terminal(id).await;
+    let get = |cred: String| {
+        f.client
+            .get(format!("{}/v1/runs/{id}/evidence", f.url))
+            .bearer_auth(cred)
+            .send()
+    };
+    assert_eq!(get(token("start", 8)).await.unwrap().status(), 403);
+    assert_eq!(get(token("other", 10)).await.unwrap().status(), 404);
+    let view = payload(get(token("read", 9)).await.unwrap()).await;
+    assert_eq!(view["availability"], "available");
+    assert_eq!(view["state"], "succeeded");
+    assert_eq!(view["evidence"]["dispatch"], "started_or_unknown");
+    assert_eq!(view["evidence"]["warning_observation"], "partial");
+    assert_eq!(view["evidence"]["warning_count"], 1);
+    assert_eq!(view["evidence"]["cleanup"], "settled");
+    assert_eq!(view["evidence"]["session_disposition"], "reusable");
+    assert!(view["evidence"]["error"].is_null());
+    assert!(!view.to_string().contains("Scripted"));
+    assert_eq!(
+        f.tool("runs_evidence", json!({"run_id":id}), &full).await["result"]["structuredContent"],
+        view
+    );
+    let old = f.tool("runs_result", json!({"run_id":id}), &full).await;
+    assert!(old["result"]["structuredContent"].get("evidence").is_none());
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn selected_result_schema_is_pinned_validated_and_shared_across_transports() {
     let f = Fixture::new(DummyScenario::StructuredSuccess).await;
     let full = token("full", 7);
@@ -2726,12 +2883,31 @@ async fn selected_result_schema_is_pinned_validated_and_shared_across_transports
     assert!(f.backend.captured_inputs().is_empty());
 
     let mut request = start("valid-schema");
-    request["result_schema"] = json!({"type":"object","required":["message"],"properties":{"message":{"type":"string"}},"additionalProperties":false});
+    request["result_schema"] = json!({"type":"object","required":["message"],"properties":{"message":{"type":"string","enum":["synthetic"],"minLength":9,"maxLength":9}},"additionalProperties":false});
+    let mut native = request.clone();
+    native["native_output"] = json!(true);
+    assert_eq!(
+        f.post("/v1/runs", &native, &full)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(f.backend.captured_inputs().is_empty());
     let response = f.post("/v1/runs", &request, &full).send().await.unwrap();
     assert_eq!(response.status(), 202);
     let receipt = payload(response).await;
     let id = receipt["run_id"].as_str().unwrap();
     assert_eq!(f.wait_terminal(id).await["state"], "succeeded");
+    assert_eq!(
+        f.post("/v1/runs", &native, &full)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
     let replay = f.tool("agents_start", request.clone(), &full).await;
     assert_eq!(replay["result"]["structuredContent"]["run_id"], id);
     assert_eq!(replay["result"]["structuredContent"]["replay"], true);
@@ -2758,6 +2934,16 @@ async fn selected_result_schema_is_pinned_validated_and_shared_across_transports
     let receipt = payload(f.post("/v1/runs", &changed, &full).send().await.unwrap()).await;
     let failed = receipt["run_id"].as_str().unwrap();
     assert_eq!(f.wait_terminal(failed).await["state"], "failed");
+    let failed_view = f
+        .tool("runs_evidence", json!({"run_id":failed}), &full)
+        .await;
+    let facts = &failed_view["result"]["structuredContent"]["evidence"];
+    assert_eq!(
+        facts["error"],
+        json!({"code":"schema_mismatch","category":"validation"})
+    );
+    assert_eq!(facts["validation_passed"], false);
+    assert_eq!(facts["session_disposition"], "reusable");
     let result = f.tool("runs_result", json!({"run_id":failed}), &full).await;
     let data: Value = serde_json::from_str(
         result["result"]["structuredContent"]["data"]
@@ -3199,6 +3385,14 @@ async fn expired_result_and_events_keep_cross_transport_replay_and_namespace_iso
         .unwrap();
     assert_eq!(rest_result.status(), 200);
     assert_eq!(payload(rest_result).await["availability"], "expired");
+    let meta = f.tool("runs_metadata", json!({"run_id":id}), &full).await;
+    let observed = &meta["result"]["structuredContent"];
+    assert_eq!(observed["profile"]["revision"], "profile_v1");
+    assert!(observed.get("data").is_none() && observed.get("evidence").is_none());
+    let expired = f.tool("runs_evidence", json!({"run_id":id}), &full).await;
+    let view = &expired["result"]["structuredContent"];
+    assert_eq!(view["availability"], "expired");
+    assert!(view["evidence"].is_null());
     let events = f
         .tool("runs_events", json!({"run_id":id,"limit":1}), &full)
         .await;
@@ -3261,5 +3455,102 @@ async fn expired_result_and_events_keep_cross_transport_replay_and_namespace_iso
         "succeeded"
     );
     assert_eq!(f.backend.captured_inputs().len(), 2);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn operations_are_private_and_passive() {
+    let f = Fixture::new(DummyScenario::Success).await;
+    let operator = token("operator", 98);
+    let full = token("full", 7);
+    let get = |path: &str, cred: &str| {
+        f.client
+            .get(format!("{}{path}", f.url))
+            .bearer_auth(cred)
+            .send()
+    };
+    for path in [
+        "/health/live",
+        "/health/ready",
+        "/v1/operations/profiles",
+        "/v1/operations/quarantine",
+        "/v1/operations/status",
+    ] {
+        assert_eq!(get(path, &full).await.unwrap().status(), 403);
+        let response = get(path, &operator).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let view = payload(response).await;
+        if path.ends_with("profiles") {
+            assert_eq!(view["profiles"][0]["status"], "unknown");
+        }
+        assert!(!view.to_string().contains("owner"));
+    }
+    assert!(f.backend.captured_inputs().is_empty());
+    let receipt = payload(
+        f.post("/v1/runs", &start("check"), &full)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id = receipt["run_id"].as_str().unwrap();
+    f.wait_terminal(id).await;
+    assert_eq!(
+        get(&format!("/v1/runs/{id}/metadata"), &operator)
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let view = payload(get("/v1/operations/profiles", &operator).await.unwrap()).await;
+    assert_eq!(view["profiles"][1]["status"], "passed");
+    assert_eq!(f.backend.captured_inputs().len(), 1);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn saturation_is_not_a_failed_health_check() {
+    let f = Fixture::with_limits(
+        DummyScenario::DelayedSuccess,
+        Duration::from_secs(3),
+        |r| r.max_outstanding = 1,
+        |_| {},
+    )
+    .await;
+    let receipt = payload(
+        f.post("/v1/runs", &start("occupy"), &token("full", 7))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let get = |path: &str| {
+        f.client
+            .get(format!("{}{path}", f.url))
+            .bearer_auth(token("operator", 98))
+            .send()
+    };
+    let ready = payload(get("/health/ready").await.unwrap()).await;
+    assert_eq!(ready["accepting_runs"], false);
+    assert_eq!(ready["saturated"], true);
+    assert_eq!(ready["status"], "healthy");
+    let counts = payload(get("/v1/operations/status").await.unwrap()).await;
+    assert_eq!(
+        counts["queued"].as_u64().unwrap() + counts["workers_busy"].as_u64().unwrap(),
+        1
+    );
+    let id = receipt["run_id"].as_str().unwrap();
+    f.client
+        .post(format!("{}/v1/runs/{id}/cancel", f.url))
+        .bearer_auth(token("full", 7))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    f.wait_terminal(id).await;
+    assert_eq!(
+        payload(get("/health/ready").await.unwrap()).await["accepting_runs"],
+        true
+    );
     f.finish().await;
 }

@@ -285,6 +285,62 @@ fn fake_process_fixture() {
 }
 
 #[tokio::test]
+#[ignore = "requires a delegated cgroup v2 service on a kernel without pidfd group signals"]
+async fn delegated_leaf_cleans_detached_descendants_without_touching_another_run() {
+    assert_eq!(std::env::var("AGENT_RUNNER_CGROUP_V2").unwrap(), "1");
+    let dir = tempfile::tempdir().unwrap();
+    let mut runs = Vec::new();
+    let parent = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let root = parent
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .unwrap();
+    for name in ["first", "second"] {
+        let ready = dir.path().join(name);
+        let mut input = spec("echo");
+        input.program = "/bin/sh".into();
+        let script = r#"trap '' TERM
+setsid /bin/sh -c 'echo $$ > "$1.tmp"; mv "$1.tmp" "$1"; exec /bin/sleep 20' child "$1" &
+wait"#;
+        input.args = vec![
+            "-c".into(),
+            script.into(),
+            "parent".into(),
+            ready.clone().into_os_string(),
+        ];
+        input.env = vec![("PATH".into(), "/bin:/usr/bin".into())];
+        input.limits.timeout = Duration::from_secs(12);
+        let token = CancellationToken::new();
+        let task = tokio::spawn(ProcessSupervisor::run(input, token.clone()));
+        wait_for_file(&ready).await;
+        let pid = std::fs::read_to_string(&ready).unwrap();
+        let membership = std::fs::read_to_string(format!("/proc/{}/cgroup", pid.trim())).unwrap();
+        let path = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .unwrap();
+        assert!(path.starts_with(&format!("{root}/runner-")));
+        runs.push((token, task, format!("/sys/fs/cgroup{path}")));
+    }
+    assert_ne!(runs[0].2, runs[1].2);
+    while let Some((token, task, path)) = runs.pop() {
+        token.cancel();
+        let report = task.await.unwrap().unwrap();
+        assert_eq!(report.reason, StopReason::Cancelled);
+        assert_eq!(report.signals.force_error, None);
+        assert!(!std::path::Path::new(&path).try_exists().unwrap());
+        if let Some((_, other, sibling)) = runs.first() {
+            assert!(!other.is_finished());
+            assert!(
+                std::fs::read_to_string(format!("{sibling}/cgroup.events"))
+                    .unwrap()
+                    .contains("populated 1")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn closed_standard_descriptors_do_not_collide_with_the_spawn_handshake() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("result");

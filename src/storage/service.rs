@@ -51,6 +51,7 @@ pub(crate) struct ServiceAdmission {
     pub independent_new_sessions: bool,
     pub resume_session_id: Option<String>,
     pub resume_native_id: Option<String>,
+    pub admitted_ms: i64,
     pub deadline_ms: i64,
     pub retention_ms: Option<i64>,
     pub max_outstanding: usize,
@@ -65,6 +66,7 @@ pub(crate) struct ServiceAdmission {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClaimedJob {
+    pub observations: crate::observations::Observations,
     pub namespace: Namespace,
     pub run_id: String,
     pub attempt_id: String,
@@ -135,12 +137,14 @@ impl StopCause {
 }
 
 struct FinishContext {
+    observations: crate::observations::Observations,
     stop: Option<StopCause>,
     max_result_bytes: usize,
     now_ms: i64,
 }
 
 pub(crate) struct Candidate {
+    pub facts: super::evidence::Facts,
     pub state: TerminalState,
     pub details: Value,
     pub cleanup: CleanupState,
@@ -150,6 +154,7 @@ pub(crate) struct Candidate {
 impl Candidate {
     pub fn stopped() -> Self {
         Self {
+            facts: Default::default(),
             state: TerminalState::Interrupted,
             details: Value::Null,
             cleanup: CleanupState::Settled,
@@ -166,10 +171,14 @@ impl SqliteStore {
         normalized: &[u8],
     ) -> Result<Option<StoredRun>, StorageError> {
         match load_run_by_key(&self.connection, namespace, key)? {
-            Some(run) if run.normalized_request != normalized => {
-                Err(StorageError::IdempotencyConflict)
-            }
             Some(run) => {
+                super::inputs::compare(
+                    &self.connection,
+                    self.input_policy.as_ref(),
+                    namespace,
+                    &run,
+                    normalized,
+                )?;
                 let managed: bool = self.connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM service_jobs WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3)",
                     params![namespace.owner_id, namespace.client_id, run.run_id], |row| row.get(0),
@@ -193,9 +202,13 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = load_run_by_key(&tx, ns, &admission.idempotency_key)? {
-            if existing.normalized_request != admission.normalized_request {
-                return Err(StorageError::IdempotencyConflict);
-            }
+            super::inputs::compare(
+                &tx,
+                self.input_policy.as_ref(),
+                ns,
+                &existing,
+                &admission.normalized_request,
+            )?;
             let managed: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM service_jobs WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3)",
                 params![ns.owner_id, ns.client_id, existing.run_id], |row| row.get(0),
@@ -340,9 +353,13 @@ impl SqliteStore {
         )? != 1 {
             return Err(StorageError::SessionBusy);
         }
+        let queue_deadline = self
+            .capacity
+            .queue_deadline(admission.admitted_ms, admission.deadline_ms)?;
+        let group = self.capacity.profiles.get(&admission.profile_id);
         tx.execute(
-            "INSERT INTO service_jobs (owner_id, client_id, run_id, attempt_id, credential_id, credential_generation, profile_id, workspace_id, state_realm, deadline_ms, independent_new_sessions) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![ns.owner_id, ns.client_id, run_id, attempt_id, admission.credential_id, admission.credential_generation, admission.profile_id, admission.workspace_id, admission.state_realm, admission.deadline_ms, admission.independent_new_sessions],
+            "INSERT INTO service_jobs (owner_id, client_id, run_id, attempt_id, credential_id, credential_generation, profile_id, workspace_id, state_realm, deadline_ms, independent_new_sessions, queue_deadline_ms, resource_group) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![ns.owner_id, ns.client_id, run_id, attempt_id, admission.credential_id, admission.credential_generation, admission.profile_id, admission.workspace_id, admission.state_realm, admission.deadline_ms, admission.independent_new_sessions, queue_deadline, group],
         )?;
         tx.execute(
             "INSERT INTO events (owner_id, client_id, run_id, event_id, sequence, kind, payload) VALUES (?1, ?2, ?3, ?4, 0, 'run.queued', ?5)",
@@ -350,7 +367,14 @@ impl SqliteStore {
         )?;
         let stored =
             super::queries::load_run(&tx, ns, &run_id)?.ok_or(StorageError::InvalidState)?;
+        super::inputs::enroll(&tx, self.input_policy.as_ref(), admission, &run_id)?;
+        super::observations::admit(&tx, admission, &run_id, &attempt_id)?;
         tx.commit()?;
+        // A missing local clock must not turn a committed admission into an error.
+        let _ = self.connection.execute(
+            "INSERT INTO temp.attempt_clock(attempt,admitted) VALUES (?1,?2)",
+            params![attempt_id, super::observations::tick()],
+        );
         Ok(AdmissionOutcome::Accepted(stored))
     }
 
@@ -363,7 +387,7 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         expire_waiting(&tx, now.into().read()?)?;
         let next = tx.query_row(
-            "SELECT MIN(j.deadline_ms) FROM service_jobs j JOIN runs r USING (owner_id, client_id, run_id) WHERE r.state = 'queued' AND j.claim_token IS NULL",
+            "SELECT MIN(COALESCE(j.queue_deadline_ms,j.deadline_ms)) FROM service_jobs j JOIN runs r USING (owner_id, client_id, run_id) WHERE r.state = 'queued' AND j.claim_token IS NULL",
             [],
             |row| row.get(0),
         )?;
@@ -378,14 +402,22 @@ impl SqliteStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now_ms = now.into().read()?;
+        let clock = now.into();
+        let now_ms = clock.read()?;
         expire_waiting(&tx, now_ms)?;
         let candidate = tx.query_row(
-            "SELECT j.owner_id, j.client_id, j.run_id, j.attempt_id, r.session_id, j.credential_id, j.profile_id, j.workspace_id, j.state_realm, j.deadline_ms, r.manifest, r.runtime, r.synthetic, r.scenario, s.native_id, j.credential_generation
+            "SELECT j.owner_id, j.client_id, j.run_id, j.attempt_id, r.session_id, j.credential_id, j.profile_id, j.workspace_id, j.state_realm, j.deadline_ms, r.manifest, r.runtime, r.synthetic, r.scenario, s.native_id, j.credential_generation,
+                    COALESCE(j.queue_deadline_ms,j.deadline_ms)
              FROM service_jobs j JOIN runs r USING (owner_id, client_id, run_id)
              JOIN sessions s ON s.owner_id=r.owner_id AND s.client_id=r.client_id AND s.session_id=r.session_id
              LEFT JOIN run_workspaces wanted ON wanted.owner_id=j.owner_id AND wanted.client_id=j.client_id AND wanted.run_id=j.run_id
+             LEFT JOIN temp.group_limits g ON g.id=j.resource_group
+             LEFT JOIN (SELECT resource_group, count(*) AS held FROM capacity_reservations
+                        WHERE resource_group IS NOT NULL AND NOT queued GROUP BY resource_group) used
+               ON used.resource_group=j.resource_group
              WHERE r.state='queued' AND j.claim_token IS NULL AND j.stop_cause IS NULL
+             AND COALESCE(j.queue_deadline_ms,j.deadline_ms)>?1
+             AND (j.resource_group IS NULL OR coalesce(used.held,0)<g.max_concurrent)
              AND NOT EXISTS (
                  SELECT 1 FROM sessions other
                  LEFT JOIN service_jobs oj ON oj.owner_id=other.owner_id AND oj.client_id=other.client_id AND oj.run_id=other.reserved_run_id
@@ -414,28 +446,35 @@ impl SqliteStore {
                  SELECT 1 FROM run_workspaces waiting
                  JOIN service_jobs older ON older.owner_id=waiting.owner_id AND older.client_id=waiting.client_id AND older.run_id=waiting.run_id
                  JOIN runs older_run ON older_run.owner_id=older.owner_id AND older_run.client_id=older.client_id AND older_run.run_id=older.run_id
-                 WHERE wanted.resource_path IS NOT NULL AND older.queue_id<j.queue_id AND older.claim_token IS NULL AND older.stop_cause IS NULL AND older.deadline_ms>?1 AND older_run.state='queued'
+                 WHERE wanted.resource_path IS NOT NULL AND older.queue_id<j.queue_id AND older.claim_token IS NULL AND older.stop_cause IS NULL AND COALESCE(older.queue_deadline_ms,older.deadline_ms)>?1 AND older_run.state='queued'
                  AND (waiting.resource_path=wanted.resource_path OR substr(waiting.resource_path,1,length(wanted.resource_path)+1)=wanted.resource_path||'/' OR substr(wanted.resource_path,1,length(waiting.resource_path)+1)=waiting.resource_path||'/'
                    OR EXISTS(SELECT 1 FROM workspace_ancestors ha JOIN workspace_ancestors wa ON ha.device=wa.device AND ha.inode=wa.inode WHERE ha.owner_id=waiting.owner_id AND ha.client_id=waiting.client_id AND ha.run_id=waiting.run_id AND wa.owner_id=wanted.owner_id AND wa.client_id=wanted.client_id AND wa.run_id=wanted.run_id AND (ha.is_target=1 OR wa.is_target=1)))
                  AND (waiting.access='exclusive' OR wanted.access='exclusive')
              ) ORDER BY j.queue_id LIMIT 1",
             [now_ms],
-            |row| Ok(ClaimedJob {
+            |row| Ok((row.get::<_, i64>(16)?, ClaimedJob { observations:Default::default(),
                 namespace: Namespace { owner_id: row.get(0)?, client_id: row.get(1)? },
                 run_id: row.get(2)?, attempt_id: row.get(3)?, session_id: row.get(4)?,
                 credential_id: row.get(5)?, profile_id: row.get(6)?, workspace_id: row.get(7)?,
                 state_realm: row.get(8)?, deadline_ms: row.get(9)?, claim_token: String::new(), manifest: row.get(10)?,
                 metadata: ExecutionMetadata { runtime: row.get(11)?, synthetic: row.get(12)?, scenario: row.get(13)? },
                 native_id: row.get(14)?, credential_generation: row.get(15)?,
-            }),
+            })),
         ).optional()?;
-        let Some(mut job) = candidate else {
+        let Some((claim_deadline, mut job)) = candidate else {
             tx.commit()?;
             return Ok(None);
         };
         job.claim_token = new_id(&tx, "claim")?;
+        // A bounded expiry sweep or a long conflict scan can cross the first-claim deadline.
+        let claim_ms = clock.read()?;
+        if claim_ms >= claim_deadline {
+            expire_waiting(&tx, claim_ms)?;
+            tx.commit()?;
+            return Ok(None);
+        }
         if tx.execute(
-            "UPDATE service_jobs SET claim_token = ?1 WHERE owner_id = ?2 AND client_id = ?3 AND run_id = ?4 AND claim_token IS NULL",
+            "UPDATE service_jobs SET claim_token = ?1, queue_deadline_ms = NULL WHERE owner_id = ?2 AND client_id = ?3 AND run_id = ?4 AND claim_token IS NULL",
             params![job.claim_token, job.namespace.owner_id, job.namespace.client_id, job.run_id],
         )? != 1 {
             return Err(StorageError::InvalidState);
@@ -444,6 +483,11 @@ impl SqliteStore {
         tx.execute("UPDATE runs SET state = 'preparing' WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3 AND state = 'queued'", params![job.namespace.owner_id, job.namespace.client_id, job.run_id])?;
         tx.execute("UPDATE attempts SET state = 'preparing' WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3 AND attempt_id = ?4 AND state = 'queued'", params![job.namespace.owner_id, job.namespace.client_id, job.run_id, job.attempt_id])?;
         tx.commit()?;
+        job.observations.claim();
+        let _ = self.connection.execute(
+            "UPDATE temp.attempt_clock SET claimed=?1 WHERE attempt=?2",
+            params![super::observations::tick(), job.attempt_id],
+        );
         Ok(Some(job))
     }
 
@@ -512,6 +556,7 @@ impl SqliteStore {
                 &job.attempt_id,
                 &Candidate::stopped(),
                 FinishContext {
+                    observations: job.observations.clone(),
                     stop: Some(cause),
                     max_result_bytes: 4096,
                     now_ms,
@@ -591,6 +636,7 @@ impl SqliteStore {
             &job.attempt_id,
             &Candidate::stopped(),
             FinishContext {
+                observations: job.observations.clone(),
                 stop: Some(cause),
                 max_result_bytes: 4096,
                 now_ms,
@@ -640,6 +686,7 @@ impl SqliteStore {
             &job.attempt_id,
             candidate,
             FinishContext {
+                observations: job.observations.clone(),
                 stop,
                 max_result_bytes,
                 now_ms,
@@ -661,7 +708,7 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now_ms = now.into().read()?;
         let row: Option<StopLookup> = tx.query_row(
-            "SELECT r.state, j.claim_token, j.attempt_id, j.deadline_ms FROM runs r LEFT JOIN service_jobs j USING (owner_id, client_id, run_id) WHERE r.owner_id = ?1 AND r.client_id = ?2 AND r.run_id = ?3",
+            "SELECT r.state, j.claim_token, j.attempt_id, COALESCE(j.queue_deadline_ms,j.deadline_ms) FROM runs r LEFT JOIN service_jobs j USING (owner_id, client_id, run_id) WHERE r.owner_id = ?1 AND r.client_id = ?2 AND r.run_id = ?3",
             params![namespace.owner_id, namespace.client_id, run_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional()?;
@@ -687,6 +734,7 @@ impl SqliteStore {
                 &attempt_id,
                 &Candidate::stopped(),
                 FinishContext {
+                    observations: Default::default(),
                     stop: Some(actual),
                     max_result_bytes: 4096,
                     now_ms,
@@ -815,6 +863,7 @@ impl SqliteStore {
             &job.attempt_id,
             candidate,
             FinishContext {
+                observations: job.observations.clone(),
                 stop,
                 max_result_bytes,
                 now_ms,
@@ -1051,11 +1100,13 @@ impl SqliteStore {
             &attempt_id,
             &Candidate {
                 state: TerminalState::Interrupted,
+                facts: super::evidence::Facts::preparation("workspace_recovery_uncertain"),
                 details: json!({"error":"workspace_recovery_uncertain"}),
                 cleanup: CleanupState::Uncertain,
                 disposition: SessionDisposition::Uncertain,
             },
             FinishContext {
+                observations: Default::default(),
                 stop: Some(cause),
                 max_result_bytes: 4096,
                 now_ms: wall_clock_ms()?,
@@ -1076,6 +1127,7 @@ impl SqliteStore {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             if cursor == 0 {
+                tx.execute("DELETE FROM temp.attempt_clock", [])?;
                 let unmanaged: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs r LEFT JOIN service_jobs j USING (owner_id, client_id, run_id) WHERE j.queue_id IS NULL AND r.state IN ('queued', 'preparing', 'running', 'validating'))",
                     [], |row| row.get(0),
@@ -1085,7 +1137,7 @@ impl SqliteStore {
                 }
             }
             let jobs = {
-                let mut stmt = tx.prepare("SELECT j.queue_id, j.owner_id, j.client_id, j.run_id, j.attempt_id, j.stop_cause, j.deadline_ms, a.spawn_intent FROM service_jobs j JOIN runs r USING (owner_id, client_id, run_id) JOIN attempts a ON a.owner_id = j.owner_id AND a.client_id = j.client_id AND a.run_id = j.run_id AND a.attempt_id = j.attempt_id WHERE j.queue_id > ?1 AND r.state IN ('queued', 'preparing', 'running', 'validating') ORDER BY j.queue_id LIMIT 64")?;
+                let mut stmt = tx.prepare("SELECT j.queue_id, j.owner_id, j.client_id, j.run_id, j.attempt_id, j.stop_cause, COALESCE(j.queue_deadline_ms,j.deadline_ms), a.spawn_intent, j.queue_deadline_ms IS NOT NULL FROM service_jobs j JOIN runs r USING (owner_id, client_id, run_id) JOIN attempts a ON a.owner_id = j.owner_id AND a.client_id = j.client_id AND a.run_id = j.run_id AND a.attempt_id = j.attempt_id WHERE j.queue_id > ?1 AND r.state IN ('queued', 'preparing', 'running', 'validating') ORDER BY j.queue_id LIMIT 64")?;
                 let rows = stmt.query_map([cursor], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -1098,6 +1150,7 @@ impl SqliteStore {
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, i64>(6)?,
                         row.get::<_, bool>(7)?,
+                        row.get::<_, bool>(8)?,
                     ))
                 })?;
                 rows.collect::<Result<Vec<_>, _>>()?
@@ -1106,7 +1159,7 @@ impl SqliteStore {
                 tx.commit()?;
                 return Ok(());
             }
-            for (queue_id, namespace, run_id, attempt_id, stop, deadline, spawn) in jobs {
+            for (queue_id, namespace, run_id, attempt_id, stop, deadline, spawn, waiting) in jobs {
                 cursor = queue_id;
                 let now_ms = clock.read()?;
                 let stop = stop.as_deref().map(StopCause::from_str).transpose()?;
@@ -1115,6 +1168,9 @@ impl SqliteStore {
                     let cause = cause.unwrap_or(StopCause::Interrupted);
                     set_stop(&tx, &namespace, &run_id, cause)?;
                     let mut candidate = Candidate::stopped();
+                    if !waiting || spawn {
+                        candidate.facts = super::evidence::Facts::recovery();
+                    }
                     if spawn {
                         candidate.cleanup = CleanupState::Uncertain;
                         candidate.disposition = SessionDisposition::Uncertain;
@@ -1126,6 +1182,7 @@ impl SqliteStore {
                         &attempt_id,
                         &candidate,
                         FinishContext {
+                            observations: Default::default(),
                             stop: Some(cause),
                             max_result_bytes: 4096,
                             now_ms,
@@ -1196,7 +1253,7 @@ fn load_stop(
 
 fn expire_waiting(tx: &Transaction<'_>, now_ms: i64) -> Result<(), StorageError> {
     let jobs = {
-        let mut statement = tx.prepare("SELECT j.owner_id, j.client_id, j.run_id, j.attempt_id FROM service_jobs j JOIN runs r USING (owner_id, client_id, run_id) WHERE r.state = 'queued' AND j.claim_token IS NULL AND j.deadline_ms <= ?1 ORDER BY j.queue_id LIMIT 64")?;
+        let mut statement = tx.prepare("SELECT j.owner_id, j.client_id, j.run_id, j.attempt_id FROM service_jobs j JOIN runs r USING (owner_id, client_id, run_id) WHERE r.state = 'queued' AND j.claim_token IS NULL AND COALESCE(j.queue_deadline_ms,j.deadline_ms) <= ?1 ORDER BY j.queue_id LIMIT 64")?;
         let rows = statement.query_map([now_ms], |row| {
             Ok((
                 Namespace {
@@ -1219,6 +1276,7 @@ fn expire_waiting(tx: &Transaction<'_>, now_ms: i64) -> Result<(), StorageError>
             &attempt_id,
             &Candidate::stopped(),
             FinishContext {
+                observations: Default::default(),
                 stop: Some(stop),
                 max_result_bytes: 4096,
                 now_ms,
@@ -1237,6 +1295,7 @@ fn finish_tx(
     context: FinishContext,
 ) -> Result<(), StorageError> {
     let FinishContext {
+        observations,
         stop,
         max_result_bytes,
         now_ms,
@@ -1263,7 +1322,8 @@ fn finish_tx(
         _ => Value::Null,
     };
     let mut payload = json!({"state": terminal.as_str(), "details": if stop.is_some() { stopped_details } else { candidate.details.clone() }}).to_string().into_bytes();
-    if payload.len() > max_result_bytes {
+    let reduced = payload.len() > max_result_bytes;
+    if reduced {
         let omitted = warnings.is_none_or(|warnings| !warnings.is_empty());
         if stop.is_some() {
             payload = json!({"state":terminal.as_str(),"details":{"warning_observation":observation.unwrap_or("unavailable"),"warnings_omitted":omitted}}).to_string().into_bytes();
@@ -1317,7 +1377,9 @@ fn finish_tx(
     if tx.execute("UPDATE attempts SET state = ?1, cleanup = ?2, disposition = ?3 WHERE owner_id = ?4 AND client_id = ?5 AND run_id = ?6 AND attempt_id = ?7", params![terminal.as_str(), cleanup, disposition, namespace.owner_id, namespace.client_id, run_id, attempt_id])? != 1 {
         return Err(StorageError::InvalidState);
     }
-    if tx.execute("INSERT INTO results (owner_id, client_id, run_id, revision, payload) VALUES (?1, ?2, ?3, '1', ?4)", params![namespace.owner_id, namespace.client_id, run_id, payload])? != 1 {
+    let evidence =
+        super::evidence::encode(candidate, &state, spawn, terminal, stop.is_some(), reduced)?;
+    if tx.execute("INSERT INTO results (owner_id, client_id, run_id, revision, payload, evidence) VALUES (?1, ?2, ?3, '1', ?4, ?5)", params![namespace.owner_id, namespace.client_id, run_id, payload, evidence])? != 1 {
         return Err(StorageError::InvalidState);
     }
     let sequence: i64 = tx.query_row("SELECT COALESCE(MAX(sequence), -1) + 1 FROM events WHERE owner_id = ?1 AND client_id = ?2 AND run_id = ?3", params![namespace.owner_id, namespace.client_id, run_id], |row| row.get(0))?;
@@ -1378,10 +1440,19 @@ fn finish_tx(
             return Err(StorageError::InvalidState);
         }
     }
+    super::inputs::finish(tx, namespace, run_id, now_ms)?;
+    super::observations::finish(
+        tx,
+        namespace,
+        run_id,
+        attempt_id,
+        &observations,
+        stop.is_some(),
+    )?;
     Ok(())
 }
 
-fn is_terminal(state: &str) -> bool {
+pub(super) fn is_terminal(state: &str) -> bool {
     matches!(
         state,
         "succeeded" | "failed" | "cancelled" | "timed_out" | "interrupted"

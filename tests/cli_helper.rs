@@ -66,9 +66,10 @@ async fn helper_does_not_keep_cli_stdin_open_after_the_cli_exits() {
 
     let temp = tempdir().unwrap();
     let script = temp.path().join("cli-fixture");
+    // Redirect before fork: the background child may not run its redirections until after the exit marker.
     std::fs::write(
         &script,
-        "#!/bin/sh\n/usr/bin/setsid /bin/sh -c 'sleep 2' </dev/null >/dev/null 2>&1 &\nexit 0\n",
+        "#!/bin/sh\nexec </dev/null\n/usr/bin/setsid /bin/sleep 2 >/dev/null 2>&1 &\nexit 0\n",
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();

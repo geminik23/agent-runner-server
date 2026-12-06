@@ -57,6 +57,13 @@ pub(super) struct Journal {
     settled: HashSet<JournalKey>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JournalMode {
+    Initialize,
+    Reopen,
+    Inspect,
+}
+
 impl Journal {
     pub(super) fn open(
         path: &Path,
@@ -64,17 +71,7 @@ impl Journal {
         owner: &File,
         store: &SqliteStore,
     ) -> Result<Self, ServiceError> {
-        #[cfg(target_os = "linux")]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = owner.metadata().map_err(|_| ServiceError::Unavailable)?;
-            format!("{:x}:{:x}", metadata.dev(), metadata.ino())
-        };
-        #[cfg(not(target_os = "linux"))]
-        let identity = {
-            let _ = owner;
-            return Err(ServiceError::InvalidConfiguration);
-        };
+        let identity = owner_identity(owner)?;
         let deferred_checkpoint_rollback = if fresh_owner {
             match std::fs::symlink_metadata(path.with_extension("intent")) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -83,9 +80,43 @@ impl Journal {
         } else {
             recover_checkpoint(path, &identity, store)?
         };
-        let mut file = open_private(path, fresh_owner)?;
-        let mut sequence = open_private(&path.with_extension("seq"), fresh_owner)?;
-        let mut epoch_file = open_private(&path.with_extension("epoch"), fresh_owner)?;
+        let mode = if fresh_owner {
+            JournalMode::Initialize
+        } else {
+            JournalMode::Reopen
+        };
+        let mut journal = Self::load(path, identity, mode)?;
+        journal.deferred_checkpoint_rollback = deferred_checkpoint_rollback;
+        Ok(journal)
+    }
+
+    /// Validate a stopped store without recovering checkpoints or advancing anchors.
+    pub(super) fn inspect(
+        path: &Path,
+        owner: &File,
+        store: &SqliteStore,
+    ) -> Result<(), &'static str> {
+        if !matches!(std::fs::symlink_metadata(path.with_extension("intent")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err("checkpoint_unverified");
+        }
+        let identity = owner_identity(owner).map_err(|_| "owner_unverified")?;
+        let journal =
+            Self::load(path, identity, JournalMode::Inspect).map_err(|_| "journal_unverified")?;
+        journal.verify(store).map_err(|_| "journal_mismatch")?;
+        if journal.anchor_lagging || !journal.pending.is_empty() {
+            return Err("journal_pending");
+        }
+        Ok(())
+    }
+
+    fn load(path: &Path, identity: String, mode: JournalMode) -> Result<Self, ServiceError> {
+        let fresh_owner = mode == JournalMode::Initialize;
+        let read_only = mode == JournalMode::Inspect;
+        let open = |p: &Path| open_checked(p, fresh_owner, read_only);
+        let mut file = open(path)?;
+        let mut sequence = open(&path.with_extension("seq"))?;
+        let mut epoch_file = open(&path.with_extension("epoch"))?;
         if fresh_owner {
             epoch_file
                 .write_all(b"00000000000000000000\n")
@@ -101,24 +132,7 @@ impl Journal {
                 .map_err(|_| ServiceError::Unavailable)?;
             sequence.sync_all().map_err(|_| ServiceError::Unavailable)?;
         }
-        sequence
-            .seek(SeekFrom::Start(0))
-            .map_err(|_| ServiceError::Unavailable)?;
-        let mut sequence_bytes = Vec::new();
-        (&mut sequence)
-            .take(22)
-            .read_to_end(&mut sequence_bytes)
-            .map_err(|_| ServiceError::Unavailable)?;
-        if sequence_bytes.len() != 21
-            || sequence_bytes[20] != b'\n'
-            || !sequence_bytes[..20].iter().all(u8::is_ascii_digit)
-        {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-        let anchored: u64 = std::str::from_utf8(&sequence_bytes[..20])
-            .map_err(|_| ServiceError::InvalidConfiguration)?
-            .parse()
-            .map_err(|_| ServiceError::InvalidConfiguration)?;
+        let anchored = read_number(&mut sequence)?;
         if fresh_owner {
             file.write_all(JOURNAL_HEADER)
                 .map_err(|_| ServiceError::Unavailable)?;
@@ -171,9 +185,11 @@ impl Journal {
         if sequence_number < anchored || sequence_number.saturating_sub(anchored) > 1 {
             return Err(ServiceError::InvalidConfiguration);
         }
-        File::open(path.parent().ok_or(ServiceError::InvalidConfiguration)?)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| ServiceError::Unavailable)?;
+        if !read_only {
+            File::open(path.parent().ok_or(ServiceError::InvalidConfiguration)?)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|_| ServiceError::Unavailable)?;
+        }
         Ok(Self {
             path: path.to_path_buf(),
             identity,
@@ -186,7 +202,7 @@ impl Journal {
             checkpoint_fault: None,
             sequence_number,
             anchor_lagging: sequence_number != anchored,
-            deferred_checkpoint_rollback,
+            deferred_checkpoint_rollback: false,
             pending,
             settled,
         })
@@ -696,13 +712,30 @@ fn read_number(file: &mut File) -> Result<u64, ServiceError> {
         .map_err(|_| ServiceError::InvalidConfiguration)
 }
 
+fn owner_identity(_owner: &File) -> Result<String, ServiceError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = _owner.metadata().map_err(|_| ServiceError::Unavailable)?;
+        Ok(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(ServiceError::InvalidConfiguration)
+}
+
 fn open_private(path: &Path, create: bool) -> Result<File, ServiceError> {
+    open_checked(path, create, false)
+}
+
+fn open_checked(path: &Path, create: bool, read_only: bool) -> Result<File, ServiceError> {
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(create);
+    options.read(true).write(!read_only).create_new(create);
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path).map_err(|_| ServiceError::Unavailable)?;
     #[cfg(target_os = "linux")]

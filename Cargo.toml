@@ -2,14 +2,23 @@
 name = "agent-runner-server"
 version = "0.1.0"
 edition = "2024"
+authors = ["Jaemin Kim <geminik23@gmail.com>"]
+description = "Run local coding agents as durable, asynchronous jobs over REST and MCP."
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/geminik23/agent-runner-server"
+keywords = ["agents", "mcp", "rest", "cli", "automation"]
+categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
 
 [dependencies]
 tokio = { version = "=1.53.1", features = ["macros", "rt", "sync", "time", "net", "signal", "io-util", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = { version = "1.0.151", features = ["raw_value"] }
 subtle = "2.6.1"
+hmac = "0.12.1"
+sha2 = "0.10.9"
 zeroize = "1.9.0"
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 rmcp = { version = "=3.5.0", default-features = false, features = ["server", "transport-streamable-http-server"] }

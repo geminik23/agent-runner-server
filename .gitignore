@@ -1,3 +1,4 @@
 **/temp
 **/target
 **/.cargo
+/release-tag.sh

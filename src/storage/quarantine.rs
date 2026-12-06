@@ -164,3 +164,60 @@ impl SqliteStore {
         Ok(updated == 1)
     }
 }
+
+#[derive(Default)]
+pub(crate) struct Summary {
+    pub counts: std::collections::BTreeMap<&'static str, usize>,
+    pub realms: std::collections::HashSet<(String, String)>,
+    pub profiles: std::collections::HashSet<String>,
+    pub workspaces: std::collections::HashSet<String>,
+}
+impl SqliteStore {
+    pub(crate) fn occupancy(&self) -> Result<(usize, usize), StorageError> {
+        let (queued, active): (i64, i64) = self.connection.query_row(
+            "SELECT count(*) FILTER(WHERE r.state='queued'), count(*) FILTER(WHERE r.state!='queued')
+             FROM service_jobs j JOIN runs r USING(owner_id,client_id,run_id)
+             WHERE r.state IN ('queued','preparing','running','validating')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            usize::try_from(queued).map_err(|_| StorageError::InvalidState)?,
+            usize::try_from(active).map_err(|_| StorageError::InvalidState)?,
+        ))
+    }
+    /// Project only blocking scope. Do not fetch process records, native identifiers or paths.
+    pub(crate) fn quarantine_summary(&self) -> Result<Summary, StorageError> {
+        let mut out = Summary::default();
+        let sql=format!("SELECT j.profile_id,r.runtime,s.state_realm,coalesce(s.reserved_run_id=r.run_id,0),s.native_id IS NOT NULL,coalesce(s.cleanup='settled',0),coalesce(a.spawn_intent,0),coalesce(w.held=1 AND w.uncertain=1,0), j.workspace_id
+            FROM runs r LEFT JOIN service_jobs j USING(owner_id,client_id,run_id)
+            LEFT JOIN attempts a USING(owner_id,client_id,run_id,attempt_id)
+            LEFT JOIN sessions s ON s.owner_id=r.owner_id AND s.client_id=r.client_id AND s.session_id=r.session_id
+            LEFT JOIN run_workspaces w ON w.owner_id=r.owner_id AND w.client_id=r.client_id AND w.run_id=r.run_id
+            WHERE r.state IN {TERMINAL} AND (s.reserved_run_id=r.run_id OR w.held=1 OR w.uncertain=1)");
+        let mut statement = self.connection.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(profile) = row.get::<_, Option<String>>(0)? {
+                out.profiles.insert(profile);
+            }
+            if row.get::<_, bool>(7)?
+                && let Some(workspace) = row.get::<_, Option<String>>(8)?
+            {
+                out.workspaces.insert(workspace);
+            }
+            let flag = |i: usize| row.get::<_, bool>(i);
+            let kind = match (flag(3)?, flag(4)?, flag(5)?, flag(6)?, flag(7)?) {
+                (true, true, true, _, false) => "session_only",
+                (true, false, _, false, true) => "workspace",
+                (true, true, false, _, _) | (true, false, _, true, _) => {
+                    out.realms.insert((row.get(1)?, row.get(2)?));
+                    "realm"
+                }
+                _ => "unknown",
+            };
+            *out.counts.entry(kind).or_default() += 1;
+        }
+        Ok(out)
+    }
+}

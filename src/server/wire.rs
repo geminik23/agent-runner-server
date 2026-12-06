@@ -10,11 +10,14 @@ use crate::{
     storage::{ResultView, StorageError},
 };
 
-pub(crate) const TOOLS: [&str; 23] = [
+pub(crate) const TOOLS: [&str; 26] = [
     "agents_list",
+    "agents_capabilities",
     "agents_start",
     "runs_get",
     "runs_result",
+    "runs_evidence",
+    "runs_metadata",
     "runs_events",
     "runs_cancel",
     "skills_register",
@@ -38,8 +41,10 @@ pub(crate) const TOOLS: [&str; 23] = [
 
 pub(crate) fn required_scopes(name: &str) -> Option<&'static [Scope]> {
     match name {
-        "agents_list" | "agents_start" => Some(&[Scope::RunStart]),
-        "runs_get" | "runs_result" | "runs_events" => Some(&[Scope::RunRead]),
+        "agents_list" | "agents_start" | "agents_capabilities" => Some(&[Scope::RunStart]),
+        "runs_get" | "runs_result" | "runs_evidence" | "runs_metadata" | "runs_events" => {
+            Some(&[Scope::RunRead])
+        }
         "runs_cancel" => Some(&[Scope::RunCancel]),
         "skills_list" | "skills_get" | "skills_defaults" => Some(&[Scope::SkillRead]),
         "skills_register" | "skills_set_enabled" | "skills_set_defaults" => {
@@ -121,7 +126,7 @@ impl From<StorageError> for ApiError {
                 Self::new(StatusCode::TOO_MANY_REQUESTS, "delivery_quota")
             }
             StorageError::QueueFull => Self::new(StatusCode::TOO_MANY_REQUESTS, "queue_full"),
-            StorageError::InvalidInput("result limit" | "event limit") => {
+            StorageError::InvalidInput("result limit" | "event limit" | "metadata limit") => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "stored_data_limit")
             }
             StorageError::InvalidInput(_) => Self::invalid(),
@@ -172,6 +177,10 @@ pub(crate) async fn execute(
     max_response_bytes: usize,
 ) -> Result<Value, ApiError> {
     match name {
+        "agents_capabilities" => {
+            let _: Empty = serde_json::from_value(args).map_err(|_| ApiError::invalid())?;
+            Ok(handle.output_capabilities(client)?)
+        }
         "agents_list" => {
             let _: Empty = serde_json::from_value(args).map_err(|_| ApiError::invalid())?;
             let profiles = handle.allowed_profiles(client)?.into_iter().map(|(g, m)| json!({
@@ -196,6 +205,24 @@ pub(crate) async fn execute(
             Ok(
                 json!({"run_id": run.run_id, "state": run.state, "metadata": metadata(&run.metadata)}),
             )
+        }
+        "runs_metadata" => {
+            let a: RunArgs = serde_json::from_value(args).map_err(|_| ApiError::invalid())?;
+            handle
+                .get_metadata(
+                    client,
+                    &a.run_id,
+                    max_response_bytes.saturating_sub(2048) / 4,
+                )
+                .await?
+                .ok_or(ApiError::new(StatusCode::NOT_FOUND, "not_found"))
+        }
+        "runs_evidence" => {
+            let a: RunArgs = serde_json::from_value(args).map_err(|_| ApiError::invalid())?;
+            handle
+                .get_evidence(client, &a.run_id)
+                .await?
+                .ok_or(ApiError::new(StatusCode::NOT_FOUND, "not_found"))
         }
         "runs_result" => {
             let a: RunArgs = serde_json::from_value(args).map_err(|_| ApiError::invalid())?;
@@ -264,11 +291,14 @@ pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value, ApiError> {
 
 pub(crate) fn schema(name: &str, max_skill_page: usize) -> Value {
     match name {
-        "agents_list" => json!({"type":"object", "additionalProperties":false}),
+        "agents_list" | "agents_capabilities" => {
+            json!({"type":"object", "additionalProperties":false})
+        }
         "agents_start" => {
             json!({"type":"object","required":["profile_id","workspace_id","input","idempotency_key"],"additionalProperties":false,"properties":{
                 "profile_id":{"type":"string"},"workspace_id":{"type":"string"},"idempotency_key":{"type":"string"},
-                "result_schema":{"type":"object","description":"Optional JSON result schema subset. Each node requires a single type: object, array, string, number, boolean or null. Object keywords are properties, required and boolean additionalProperties; array supports items. Maximum schema depth is 12 and maximum nodes is 128. Validated output is limited to 262144 bytes. Unsupported types and keywords are rejected."},
+                "native_output":{"type":"boolean","description":"Required only for a dedicated native profile with an identical operator-defined result_schema. No text fallback."},
+                "result_schema":{"type":"object","description":"Post-run validation: one type per node. object: properties, required, boolean additionalProperties; array: items, minItems, maxItems; string: enum (1-128 distinct strings), minLength, maxLength in Unicode scalars; number or integer: minimum, maximum; boolean or null. Limits: depth 12, 128 nodes, 262144 output bytes. Unsupported keywords are rejected."},
                 "skills":{"description":"When omitted, use defaults. When present, replace defaults with exactly this ordered list; an empty list selects no skills. Nonempty selection requires SkillRead.","type":"array","maxItems":32,"items":{"type":"object","required":["skill_id","version"],"additionalProperties":false,"properties":{"skill_id":{"type":"string"},"version":{"type":"string"}}}},
                 "hooks":{"type":"array","maxItems":32,"description":"Omitted uses defaults; an explicit list replaces them.","items":{"type":"object","required":["hook_id","version"],"additionalProperties":false,"properties":{"hook_id":{"type":"string"},"version":{"type":"string"}}}},
                 "input":{"type":"object","required":["request"],"additionalProperties":false,"properties":{"request":{"type":"string"}}},

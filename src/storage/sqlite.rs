@@ -11,32 +11,151 @@ use super::{
     },
 };
 
-const SCHEMA_VERSION: i64 = 7;
-const APPLICATION_ID: i64 = 0x41525353;
-const INITIAL_MIGRATION: &str = include_str!("../../migrations/0001_initial.sql");
-const RUN_SERVICE_MIGRATION: &str = include_str!("../../migrations/0002_run_service.sql");
-const SKILL_REGISTRY_MIGRATION: &str = include_str!("../../migrations/0003_skill_registry.sql");
-const COMPLETION_DELIVERY_MIGRATION: &str =
-    include_str!("../../migrations/0004_completion_delivery.sql");
-const RUN_RETENTION_MIGRATION: &str = include_str!("../../migrations/0005_run_retention.sql");
-const WORKSPACE_MIGRATION: &str = include_str!("../../migrations/0006_workspace_coordination.sql");
-const PROCESS_IDENTITY_MIGRATION: &str = include_str!("../../migrations/0007_process_identity.sql");
+// The earlier development lineage also used user_version 1. Never infer identity from that number alone.
+const APPLICATION_ID: i64 = 0x41525331;
+const SCHEMA_VERSION: i64 = 1;
+const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
+
+#[derive(PartialEq)]
+enum Schema {
+    Empty,
+    Current,
+}
+
+// A missing trigger or partial index can silently weaken the contract even when all tables exist.
+// Compare stored DDL, excluding SQLite's internal statistics and automatic indexes.
+fn definitions(db: &Connection) -> Result<Vec<String>, StorageError> {
+    let mut statement = db.prepare(
+        "SELECT sql FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
+}
+
+fn schema(db: &Connection) -> Result<Schema, StorageError> {
+    let id: i64 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match (id, version) {
+        (0, 0) => {
+            let empty: bool = db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",
+                [],
+                |r| r.get(0),
+            )?;
+            if empty {
+                Ok(Schema::Empty)
+            } else {
+                Err(StorageError::InvalidDatabase)
+            }
+        }
+        (APPLICATION_ID, SCHEMA_VERSION) => {
+            // Derive the expected catalog from the same SQL used for creation, once per process.
+            static EXPECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            if EXPECTED.get().is_none() {
+                let reference = Connection::open_in_memory()?;
+                reference.execute_batch(&INITIAL_SCHEMA.replace("\r\n", "\n"))?;
+                let _ = EXPECTED.set(definitions(&reference)?);
+            }
+            if EXPECTED.get() != Some(&definitions(db)?) {
+                return Err(StorageError::InvalidDatabase);
+            }
+            Ok(Schema::Current)
+        }
+        (APPLICATION_ID, other) => Err(StorageError::UnsupportedSchema(other)),
+        _ => Err(StorageError::InvalidDatabase),
+    }
+}
+
+fn initialize_schema(connection: &mut Connection) -> Result<(), StorageError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if schema(&tx)? == Schema::Empty {
+        tx.execute_batch(&INITIAL_SCHEMA.replace("\r\n", "\n"))?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 /// Owns a synchronous SQLite connection; async callers must avoid blocking their runtime.
 pub struct SqliteStore {
+    pub(crate) capacity: super::capacity::CapacityPolicy,
+    pub(super) input_policy: Option<super::inputs::InputPolicy>,
     pub(super) connection: Connection,
 }
 
 impl SqliteStore {
-    /// Opens a file-backed store and applies supported migrations atomically.
+    /// Initializes an empty store atomically or verifies the existing schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::initialize(Connection::open(path)?)
     }
 
-    /// Opens a database without migration or writes for ownership-journal verification.
+    /// Checks an existing database without initializing it, including for read-only diagnostic clients.
+    pub fn verify_schema(connection: &Connection) -> Result<(), StorageError> {
+        let tx = connection.unchecked_transaction()?;
+        if schema(&tx)? != Schema::Current {
+            return Err(StorageError::InvalidDatabase);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Only for an offline diagnostic. Immutable SQLite connections ignore hot journals and WAL.
+    pub(crate) fn diagnostic_snapshot(path: &Path) -> Result<Self, &'static str> {
+        use std::fmt::Write;
+        let path = path.canonicalize().map_err(|_| "database_unavailable")?;
+        let metadata = std::fs::metadata(&path).map_err(|_| "database_unavailable")?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err("database_unavailable");
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            if !matches!(std::fs::symlink_metadata(sidecar), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err("database_sidecar_unverified");
+            }
+        }
+        // Encode query delimiters too: a configured filename must not provide SQLite options.
+        let mut uri = String::from("file:");
+        for byte in path.to_str().ok_or("database_unavailable")?.bytes() {
+            if byte == b'/' || byte.is_ascii_alphanumeric() {
+                uri.push(byte as char);
+            } else {
+                write!(uri, "%{byte:02X}").expect("writing to string");
+            }
+        }
+        uri.push_str("?mode=ro&immutable=1");
+        let connection = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|_| "database_unavailable")?;
+        Self::verify_schema(&connection).map_err(|e| match e {
+            StorageError::InvalidDatabase | StorageError::UnsupportedSchema(_) => {
+                "database_incompatible"
+            }
+            _ => "database_unverified",
+        })?;
+        Ok(Self {
+            connection,
+            capacity: Default::default(),
+            input_policy: None,
+        })
+    }
+
+    /// Reject incompatible databases before owner acquisition or journal recovery.
+    /// A fresh service may have only created the empty file for its exclusive lock.
     pub(crate) fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(Self { connection })
+        let tx = connection.unchecked_transaction()?;
+        schema(&tx)?;
+        tx.commit()?;
+        Ok(Self {
+            connection,
+            capacity: Default::default(),
+            input_policy: None,
+        })
     }
 
     /// Opens an isolated in-memory store.
@@ -47,76 +166,14 @@ impl SqliteStore {
     fn initialize(mut connection: Connection) -> Result<Self, StorageError> {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: i64 =
-            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let application_id: i64 =
-            transaction.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        match (application_id, version) {
-            (0, 0) => {
-                let occupied: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if occupied {
-                    return Err(StorageError::InvalidDatabase);
-                }
-                transaction.execute_batch(INITIAL_MIGRATION)?;
-                transaction.execute_batch(RUN_SERVICE_MIGRATION)?;
-                transaction.execute_batch(SKILL_REGISTRY_MIGRATION)?;
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 1) => {
-                transaction.execute_batch(RUN_SERVICE_MIGRATION)?;
-                transaction.execute_batch(SKILL_REGISTRY_MIGRATION)?;
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 2) => {
-                transaction.execute_batch(SKILL_REGISTRY_MIGRATION)?;
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 3) => {
-                transaction.execute_batch(COMPLETION_DELIVERY_MIGRATION)?;
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 4) => {
-                transaction.execute_batch(RUN_RETENTION_MIGRATION)?;
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 5) => {
-                transaction.execute_batch(WORKSPACE_MIGRATION)?;
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, 6) => {
-                transaction.execute_batch(PROCESS_IDENTITY_MIGRATION)?;
-                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            (APPLICATION_ID, SCHEMA_VERSION) => {}
-            (APPLICATION_ID, other) => return Err(StorageError::UnsupportedSchema(other)),
-            _ => return Err(StorageError::InvalidDatabase),
-        }
-        transaction.commit()?;
-        Ok(Self { connection })
+        initialize_schema(&mut connection)?;
+        connection.execute_batch("CREATE TEMP TABLE attempt_clock(attempt TEXT PRIMARY KEY, admitted INTEGER NOT NULL, claimed INTEGER) WITHOUT ROWID;
+            CREATE TEMP TABLE group_limits(id TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL CHECK(max_concurrent > 0)) WITHOUT ROWID;")?;
+        Ok(Self {
+            connection,
+            capacity: Default::default(),
+            input_policy: None,
+        })
     }
 
     /// Creates a storage namespace without granting credentials or permissions.
@@ -369,4 +426,22 @@ pub(super) fn validate_namespace(namespace: &Namespace) -> Result<(), StorageErr
 pub(super) fn validate_skill(reference: &SkillRef) -> Result<(), StorageError> {
     nonempty(&reference.skill_id, "skill_id")?;
     nonempty(&reference.version, "skill version")
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    #[test]
+    fn schema_initialization_is_atomic_even_when_storage_fills() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "max_page_count", 3).unwrap();
+        assert!(matches!(
+            initialize_schema(&mut db),
+            Err(StorageError::Database(_))
+        ));
+        assert!(schema(&db).unwrap() == Schema::Empty);
+        db.pragma_update(None, "max_page_count", 1000).unwrap();
+        initialize_schema(&mut db).unwrap();
+        SqliteStore::verify_schema(&db).unwrap();
+    }
 }

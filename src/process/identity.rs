@@ -28,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ProcessError;
 
+mod cgroup;
+const JOIN: u8 = 0x72;
 const CHALLENGE: u8 = 0x71;
 const GO: u8 = 0x36;
 const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
@@ -39,6 +41,7 @@ static REAPER: Mutex<Option<std_mpsc::SyncSender<ReapJob>>> = Mutex::new(None);
 
 struct ReapJob {
     fd: OwnedFd,
+    leaf: Option<cgroup::Leaf>,
     _permit: SemaphorePermit<'static>,
 }
 
@@ -80,7 +83,12 @@ fn reap_loop(receiver: std_mpsc::Receiver<ReapJob>) {
         }
         let mut index = 0;
         while index < active.len() {
-            if reap_ready(&active[index].fd) {
+            if reap_ready(&active[index].fd)
+                && active[index]
+                    .leaf
+                    .as_mut()
+                    .is_none_or(cgroup::Leaf::remove_empty)
+            {
                 active.swap_remove(index);
             } else {
                 index += 1;
@@ -108,38 +116,38 @@ impl Drop for CancelQueued {
 
 pub(super) struct OwnedGroup {
     fd: Option<OwnedFd>,
-    #[cfg(test)]
     pid: u32,
+    leaf: Option<cgroup::Leaf>,
     cleanup_permit: Option<SemaphorePermit<'static>>,
     armed: bool,
 }
 
 impl OwnedGroup {
-    fn open(pid: u32) -> Result<Self, io::ErrorKind> {
+    fn open(pid: u32) -> Result<Self, (&'static str, io::ErrorKind)> {
         let pid = i32::try_from(pid)
             .ok()
             .filter(|id| *id > 1)
             .and_then(Pid::from_raw)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let fd = pidfd_open(pid, PidfdFlags::empty()).map_err(error_kind)?;
+            .ok_or(("invalid_child", io::ErrorKind::InvalidInput))?;
+        let fd = pidfd_open(pid, PidfdFlags::empty()).map_err(|e| ("pidfd_open", error_kind(e)))?;
         let status = waitid(
             WaitId::PidFd(fd.as_fd()),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
         )
-        .map_err(error_kind)?;
+        .map_err(|e| ("waitid_pidfd", error_kind(e)))?;
         if status.is_some() {
-            return Err(io::ErrorKind::NotFound);
+            return Err(("child_exited", io::ErrorKind::NotFound));
         }
         Ok(Self {
             fd: Some(fd),
-            #[cfg(test)]
             pid: pid.as_raw_pid() as u32,
+            leaf: None,
             cleanup_permit: None,
             armed: false,
         })
     }
 
-    fn group_signal_raw(&self, signal: i32) -> Result<(), io::ErrorKind> {
+    fn send_raw(&self, signal: i32, flags: libc::c_uint) -> io::Result<()> {
         let fd = self.fd.as_ref().ok_or(io::ErrorKind::NotFound)?;
         // SAFETY: The pidfd stays owned for the syscall, the signal is a valid signal or zero, and Linux accepts a null siginfo pointer.
         let result = unsafe {
@@ -148,28 +156,35 @@ impl OwnedGroup {
                 fd.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
-                PIDFD_SIGNAL_PROCESS_GROUP,
+                flags,
             )
         };
         if result == 0 {
             Ok(())
         } else {
-            Err(io::Error::last_os_error().kind())
+            Err(io::Error::last_os_error())
         }
     }
 
     fn probe(&self) -> Result<(), io::ErrorKind> {
-        self.group_signal_raw(0)
+        if let Some(leaf) = &self.leaf {
+            return leaf.verify(self.pid).map_err(|e| e.kind());
+        }
+        self.send_raw(0, PIDFD_SIGNAL_PROCESS_GROUP)
+            .map_err(|e| e.kind())
     }
 
     pub(super) fn signal(&self, signal: Signal) -> Result<(), io::ErrorKind> {
-        match self.group_signal_raw(signal.as_raw()) {
+        if let Some(leaf) = &self.leaf {
+            return leaf.signal(signal).map_err(|e| e.kind());
+        }
+        match self.send_raw(signal.as_raw(), PIDFD_SIGNAL_PROCESS_GROUP) {
             Ok(()) => Ok(()),
             Err(group_error) => {
                 if let Some(fd) = &self.fd {
                     let _ = pidfd_send_signal(fd, signal);
                 }
-                Err(group_error)
+                Err(group_error.kind())
             }
         }
     }
@@ -179,6 +194,10 @@ impl OwnedGroup {
         tokio::time::timeout(grace, reap_owned(fd))
             .await
             .unwrap_or(false)
+    }
+
+    pub(super) fn remove_empty(&mut self) -> bool {
+        self.leaf.as_mut().is_none_or(cgroup::Leaf::remove_empty)
     }
 
     pub(super) fn disarm(&mut self) {
@@ -193,6 +212,7 @@ impl Drop for OwnedGroup {
             if let (Some(fd), Some(permit)) = (self.fd.take(), self.cleanup_permit.take()) {
                 let job = ReapJob {
                     fd,
+                    leaf: self.leaf.take(),
                     _permit: permit,
                 };
                 if let Ok(sender) = reaper() {
@@ -254,15 +274,19 @@ fn child_write(fd: libc::c_int, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn child_read(fd: libc::c_int, expected: u8) -> io::Result<()> {
+    if child_byte(fd)? == expected {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::EINVAL))
+    }
+}
+
+fn child_byte(fd: libc::c_int) -> io::Result<u8> {
     let mut byte = 0_u8;
     // SAFETY: byte is a valid one-byte output buffer and fd is inherited by the child.
     let count = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
     if count == 1 {
-        if byte == expected {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(libc::EINVAL))
-        }
+        Ok(byte)
     } else if count == 0 {
         Err(io::Error::from_raw_os_error(libc::EPIPE))
     } else {
@@ -396,10 +420,68 @@ fn nonce() -> Result<[u8; 32], ProcessError> {
     Ok(value)
 }
 
-#[derive(Clone, Copy)]
-struct LaunchPolicy {
+struct LaunchPolicy<'a> {
     probe: fn(&OwnedGroup) -> Result<(), io::ErrorKind>,
     spawn: fn(&mut Command) -> io::Result<Child>,
+    // A diagnostic handshake must never release the child to exec.
+    diagnosis: Option<&'a mut Result<Option<&'static str>, &'static str>>,
+}
+
+fn check_signals(mut send: impl FnMut(libc::c_uint) -> io::Result<()>) -> Result<(), &'static str> {
+    for flags in [0, PIDFD_SIGNAL_PROCESS_GROUP] {
+        if let Err(error) = send(flags) {
+            return Err(match error.raw_os_error() {
+                Some(libc::EPERM | libc::EACCES) if flags == 0 => "pidfd_signal_denied",
+                Some(libc::EPERM | libc::EACCES) => "group_signal_denied",
+                Some(libc::ESRCH) => "child_identity_lost",
+                Some(libc::EINVAL) if flags != 0 => "group_flag_rejected",
+                _ if flags == 0 => "pidfd_signal_failed",
+                _ => "group_signal_failed",
+            });
+        }
+    }
+    Ok(())
+}
+
+// Only a rejected group flag, never a failed basic check or policy denial, can select a leaf.
+fn select_leaf<T>(
+    probe: Result<(), &'static str>,
+    create: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<Option<T>, &'static str> {
+    match probe {
+        Ok(()) => Ok(None),
+        Err("group_flag_rejected") => create().map(Some),
+        Err(reason) => Err(reason),
+    }
+}
+
+/// Use a verified, pre-exec group leader, not the operator's terminal process group.
+pub(crate) async fn diagnose_supervision() -> Result<Option<&'static str>, &'static str> {
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.as_std_mut().process_group(0);
+    let token = CancellationToken::new();
+    let limit = Duration::from_secs(3);
+    let mut result = Err("identity_handshake_failed");
+    let _ = spawn_checked(
+        command,
+        &token,
+        &token,
+        Instant::now() + limit,
+        limit,
+        limit,
+        LaunchPolicy {
+            probe: OwnedGroup::probe,
+            spawn: Command::spawn,
+            diagnosis: Some(&mut result),
+        },
+    )
+    .await;
+    result
 }
 
 pub(super) async fn spawn(
@@ -420,6 +502,7 @@ pub(super) async fn spawn(
         LaunchPolicy {
             probe: OwnedGroup::probe,
             spawn: Command::spawn,
+            diagnosis: None,
         },
     )
     .await
@@ -432,7 +515,7 @@ async fn spawn_checked(
     deadline: Instant,
     timeout: Duration,
     cleanup_grace: Duration,
-    policy: LaunchPolicy,
+    policy: LaunchPolicy<'_>,
 ) -> Result<(Child, OwnedGroup, u32), ProcessError> {
     if cancellation.is_cancelled() || dropped.is_cancelled() {
         return Err(ProcessError::CancelledBeforeSpawn);
@@ -456,6 +539,8 @@ async fn spawn_checked(
         permit = CLEANUP_SLOTS.acquire() => permit.map_err(|_|ProcessError::SupervisorFailed)?,
     };
     let secret = nonce()?;
+    let candidate = cgroup::candidate();
+    let procs = candidate.as_deref().map(cgroup::procs);
     let (parent, peer) = StdUnixStream::pair().map_err(|e| ProcessError::Setup(e.kind()))?;
     let parent = outside_stdio(parent)?;
     let peer = outside_stdio(peer)?;
@@ -496,7 +581,11 @@ async fn spawn_checked(
             let pid = libc::getpid().to_ne_bytes();
             child_write(child_fd, &pid)?;
             child_write(child_fd, &secret)?;
-            child_read(child_fd, CHALLENGE)?;
+            match (child_byte(child_fd)?, &procs) {
+                (CHALLENGE, _) => (),
+                (JOIN, Some(path)) => cgroup::join(path)?,
+                _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            }
             child_write(child_fd, &secret)?;
             child_read(child_fd, GO)
         });
@@ -551,12 +640,44 @@ async fn spawn_checked(
     }
     let mut group = match OwnedGroup::open(pid) {
         Ok(group) => group,
-        Err(kind) => {
+        Err((stage, kind)) => {
+            if let Some(result) = policy.diagnosis {
+                *result = Err(match kind {
+                    io::ErrorKind::PermissionDenied => "identity_denied",
+                    _ => stage,
+                });
+            }
             abandon(&parent, &actor, task);
             return Err(ProcessError::IdentityUnavailable(kind));
         }
     };
     group.cleanup_permit = Some(cleanup_permit);
+    let mut challenge = CHALLENGE;
+    if let Some(path) = candidate {
+        match select_leaf(check_signals(|flags| group.send_raw(0, flags)), || {
+            if !cgroup::unfiltered() {
+                return Err("cgroup_policy_unknown");
+            }
+            cgroup::Leaf::create(path).map_err(|_| "cgroup_unavailable")
+        }) {
+            Ok(None) => (),
+            Ok(Some(leaf)) => {
+                group.leaf = Some(leaf);
+                // Cancellation during migration must transfer the leaf and permit together.
+                group.armed = true;
+                challenge = JOIN;
+            }
+            Err(reason) => {
+                if let Some(result) = policy.diagnosis {
+                    *result = Err(reason);
+                }
+                abandon(&parent, &actor, task);
+                return Err(ProcessError::IdentityUnavailable(
+                    io::ErrorKind::PermissionDenied,
+                ));
+            }
+        }
+    }
     let mut ack = [0_u8; 32];
     let verified = tokio::select! {
         biased;
@@ -568,9 +689,14 @@ async fn spawn_checked(
             Ok(Ok(child)) => return Err(ProcessError::StartedUnsettled{pid:child.id().unwrap_or(0),kind:io::ErrorKind::InvalidData}),
             Err(_) => return Err(ProcessError::SupervisorFailed),
         },
-        result = async {send(&actor,&[CHALLENGE]).await?; receive(&actor,&mut ack).await} => result.map_err(|e|ProcessError::Setup(e.kind())),
+        result = async {send(&actor,&[challenge]).await?; receive(&actor,&mut ack).await} => result.map_err(|e|ProcessError::Setup(e.kind())),
     };
     if let Err(error) = verified {
+        if group.leaf.is_some()
+            && let Some(result) = policy.diagnosis
+        {
+            *result = Err("cgroup_join_failed");
+        }
         abandon(&parent, &actor, task);
         return Err(error);
     }
@@ -579,6 +705,26 @@ async fn spawn_checked(
         return Err(ProcessError::IdentityUnavailable(
             io::ErrorKind::InvalidData,
         ));
+    }
+    if let Some(result) = policy.diagnosis {
+        let checks = if group.leaf.is_some() {
+            group
+                .probe()
+                .map(|_| Some("delegated_cgroup_v2"))
+                .map_err(|_| "cgroup_join_failed")
+        } else {
+            check_signals(|flags| group.send_raw(0, flags)).map(|_| None)
+        };
+        // EOF makes pre_exec return EPIPE. Command::spawn reaps that child before returning the error.
+        let _ = parent.shutdown(Shutdown::Write);
+        *result = match tokio::time::timeout(cleanup_grace, &mut task).await {
+            Ok(Ok(Err(e))) if e.raw_os_error() == Some(libc::EPIPE) && group.remove_empty() => {
+                group.disarm();
+                checks
+            }
+            _ => Err("probe_cleanup_unknown"),
+        };
+        return Err(ProcessError::CancelledBeforeSpawn);
     }
     group.armed = true;
     if let Err(kind) = (policy.probe)(&group) {
@@ -620,7 +766,7 @@ async fn spawn_checked(
         Ok(Ok(child)) => child,
         Ok(Err(error)) => {
             let _ = group.signal(Signal::KILL);
-            if group.reap_after_force(cleanup_grace).await {
+            if group.reap_after_force(cleanup_grace).await && group.remove_empty() {
                 group.disarm();
             }
             return Err(ProcessError::StartedUnsettled {
@@ -638,6 +784,9 @@ async fn spawn_checked(
     }
     Ok((child, group, pid))
 }
+
+#[cfg(test)]
+mod ownership;
 
 #[cfg(test)]
 mod tests {
@@ -669,6 +818,43 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(30));
             }
         }
+    }
+
+    #[test]
+    fn delegated_mode_never_retries_denials_or_overrides_native_support() {
+        let check = |basic: i32, group: i32| {
+            super::check_signals(|flags| {
+                let errno = if flags == 0 { basic } else { group };
+                if errno == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(errno))
+                }
+            })
+        };
+        let forbidden = || -> Result<(), &'static str> { panic!("unexpected delegation") };
+        assert_eq!(super::select_leaf(check(0, 0), forbidden), Ok(None));
+        for (basic, group) in [
+            (libc::EINVAL, 0),
+            (libc::EPERM, 0),
+            (0, libc::EPERM),
+            (0, libc::EACCES),
+            (0, libc::ESRCH),
+            (0, libc::EIO),
+        ] {
+            let error = check(basic, group).unwrap_err();
+            assert_eq!(super::select_leaf(Err(error), forbidden), Err(error));
+        }
+        assert_eq!(
+            super::select_leaf(check(0, libc::EINVAL), || Ok(())),
+            Ok(Some(()))
+        );
+        assert_eq!(
+            super::select_leaf(check(0, libc::EINVAL), || Err::<(), _>(
+                "cgroup_unavailable"
+            )),
+            Err("cgroup_unavailable")
+        );
     }
 
     #[test]
@@ -749,6 +935,7 @@ mod tests {
             LaunchPolicy {
                 probe: observe,
                 spawn: Command::spawn,
+                diagnosis: None,
             },
         )
         .await;
@@ -778,58 +965,271 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnostic_handshake_never_releases_the_target() {
+        let result = super::diagnose_supervision().await;
+        assert!(
+            matches!(result, Ok(_) | Err("group_flag_rejected")),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_identity_probe_never_executes_and_reaps_the_preexec_child() {
-        fn reject(group: &OwnedGroup) -> Result<(), io::ErrorKind> {
+        fn reject<const ERRNO: i32>(group: &OwnedGroup) -> Result<(), io::ErrorKind> {
             PROBE_PID.store(group.pid, Ordering::SeqCst);
-            Err(io::ErrorKind::Unsupported)
+            let failure = super::check_signals(|flags| {
+                if flags == 0 {
+                    group.send_raw(0, flags)
+                } else {
+                    Err(io::Error::from_raw_os_error(ERRNO))
+                }
+            });
+            let reason = match ERRNO {
+                libc::EINVAL => "group_flag_rejected",
+                libc::ESRCH => "child_identity_lost",
+                _ => "group_signal_denied",
+            };
+            assert_eq!(failure, Err(reason));
+            Err(io::Error::from_raw_os_error(ERRNO).kind())
         }
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("marker");
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "process::identity::tests::marker_fixture",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env("AGENT_RUNNER_IDENTITY_MARKER", &marker)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command.as_std_mut().process_group(0);
-        let token = CancellationToken::new();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let result = spawn_checked(
-            command,
-            &token,
-            &token,
-            deadline,
-            Duration::from_secs(3),
-            Duration::from_secs(1),
-            LaunchPolicy {
-                probe: reject,
-                spawn: Command::spawn,
-            },
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(ProcessError::IdentityUnavailable(
-                io::ErrorKind::Unsupported
-            ))
-        ));
-        let pid = PROBE_PID.load(Ordering::SeqCst);
-        assert_ne!(pid, 0);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
-            while rustix::process::test_kill_process(pid).is_ok() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            super::check_signals(|flags| {
+                assert_eq!(flags, 0);
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            }),
+            Err("pidfd_signal_failed")
+        );
+        assert_eq!(
+            super::check_signals(|_| Err(io::Error::from_raw_os_error(libc::EPERM))),
+            Err("pidfd_signal_denied")
+        );
+        for (errno, reject) in [
+            (
+                libc::EINVAL,
+                reject::<{ libc::EINVAL }> as fn(&OwnedGroup) -> Result<(), io::ErrorKind>,
+            ),
+            (libc::EPERM, reject::<{ libc::EPERM }>),
+            (libc::EACCES, reject::<{ libc::EACCES }>),
+            (libc::ESRCH, reject::<{ libc::ESRCH }>),
+        ] {
+            PROBE_PID.store(0, Ordering::SeqCst);
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("marker");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "process::identity::tests::marker_fixture",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("AGENT_RUNNER_IDENTITY_MARKER", &marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command.as_std_mut().process_group(0);
+            let token = CancellationToken::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let result = spawn_checked(
+                command,
+                &token,
+                &token,
+                deadline,
+                Duration::from_secs(3),
+                Duration::from_secs(1),
+                LaunchPolicy {
+                    probe: reject,
+                    spawn: Command::spawn,
+                    diagnosis: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ProcessError::IdentityUnavailable(kind)) if kind == io::Error::from_raw_os_error(errno).kind())
+            );
+            let pid = PROBE_PID.load(Ordering::SeqCst);
+            assert_ne!(pid, 0);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+                while rustix::process::test_kill_process(pid).is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("pre-exec child was not reaped");
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn cancellation_before_go_and_runtime_shutdown_both_release_child_identity() {
+        use std::os::fd::AsFd;
+        use std::sync::Mutex;
+
+        static CANCEL: Mutex<Option<CancellationToken>> = Mutex::new(None);
+        static BEFORE_GO: Mutex<Option<std::os::fd::OwnedFd>> = Mutex::new(None);
+        fn cancel_before_go(group: &OwnedGroup) -> Result<(), io::ErrorKind> {
+            group.probe()?;
+            *BEFORE_GO.lock().unwrap() = Some(group.fd.as_ref().unwrap().try_clone().unwrap());
+            CANCEL.lock().unwrap().take().unwrap().cancel();
+            Ok(())
+        }
+
+        for before_go in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("executed");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let fd = runtime.block_on(async {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["--exact", "process::identity::tests::marker_fixture"])
+                    .env_clear()
+                    .env("AGENT_RUNNER_IDENTITY_MARKER", &marker)
+                    .env("AGENT_RUNNER_IDENTITY_SLEEP", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                command.as_std_mut().process_group(0);
+                let token = CancellationToken::new();
+                if before_go {
+                    *CANCEL.lock().unwrap() = Some(token.clone());
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let result = spawn_checked(
+                    command,
+                    &token,
+                    &CancellationToken::new(),
+                    deadline,
+                    Duration::from_secs(3),
+                    Duration::from_secs(1),
+                    LaunchPolicy {
+                        probe: if before_go {
+                            cancel_before_go
+                        } else {
+                            OwnedGroup::probe
+                        },
+                        spawn: Command::spawn,
+                        diagnosis: None,
+                    },
+                )
+                .await;
+                if before_go {
+                    assert!(matches!(
+                        result,
+                        Err(ProcessError::StartedUnsettled {
+                            kind: io::ErrorKind::Interrupted,
+                            ..
+                        })
+                    ));
+                    return BEFORE_GO.lock().unwrap().take().unwrap();
+                }
+                let (child, group, _) = result.unwrap();
+                let fd = group.fd.as_ref().unwrap().try_clone().unwrap();
+                // Shutdown, not explicit cancellation, drops the live task and its cleanup permit.
+                tokio::spawn(async move {
+                    let _owned = (child, group);
+                    std::future::pending::<()>().await;
+                });
+                tokio::time::timeout_at(deadline, async {
+                    while !marker.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                fd
+            });
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            // Observe without competing with the reaper or relying on a reusable numeric PID.
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                use rustix::process::{WaitId, WaitIdOptions, waitid};
+                match waitid(
+                    WaitId::PidFd(fd.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+                ) {
+                    Err(rustix::io::Errno::CHILD) => break,
+                    Ok(_) => assert!(std::time::Instant::now() < until, "child not reaped"),
+                    Err(error) => panic!("unexpected wait error: {error}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-        })
-        .await
-        .expect("pre-exec child was not reaped");
-        assert!(!marker.exists());
+            assert_eq!(marker.exists(), !before_go);
+        }
+    }
+
+    #[test]
+    fn observe_exit_before_draining_and_reaping_leader() {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        // Run alone so no concurrent test or runtime can reap the group leader.
+        const ISOLATED: &str = "AGENT_RUNNER_ISOLATED_WAIT_TEST";
+        if std::env::var_os(ISOLATED).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::identity::tests::observe_exit_before_draining_and_reaping_leader",
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return;
+        }
+        // Keep a pipe open past leader exit. This fixture owns the only Child handle.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 4 & read line; exit 0"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let group = OwnedGroup::open(child.id()).unwrap();
+        drop(child.stdin.take());
+        let fd = group.fd.as_ref().unwrap();
+        let observe = || {
+            waitid(
+                WaitId::PidFd(fd.as_fd()),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+            )
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while observe().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut pipe = child.stdout.take().unwrap();
+        rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK).unwrap();
+        assert_eq!(
+            pipe.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Test only: this one waiter retains the exited leader until after the last group operation.
+        let leader = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        assert_eq!(rustix::process::getpgid(Some(leader)).unwrap(), leader);
+        assert!(observe().unwrap().is_some());
+        rustix::process::kill_process_group(leader, rustix::process::Signal::KILL).unwrap();
+        loop {
+            match pipe.read(&mut [0]) {
+                Ok(0) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("unexpected pipe state: {other:?}"),
+            }
+        }
+        assert!(observe().unwrap().is_some());
+        assert!(child.wait().unwrap().success());
+        assert!(matches!(observe(), Err(rustix::io::Errno::CHILD)));
     }
 
     #[tokio::test]
@@ -859,6 +1259,7 @@ mod tests {
             LaunchPolicy {
                 probe: OwnedGroup::probe,
                 spawn: Command::spawn,
+                diagnosis: None,
             },
         )
         .await;
@@ -913,6 +1314,7 @@ mod tests {
                         LaunchPolicy {
                             probe: OwnedGroup::probe,
                             spawn: Command::spawn,
+                            diagnosis: None,
                         },
                     )
                     .await
@@ -987,6 +1389,7 @@ mod tests {
                     LaunchPolicy {
                         probe: OwnedGroup::probe,
                         spawn: Command::spawn,
+                        diagnosis: None,
                     },
                 )
                 .await
@@ -1053,6 +1456,7 @@ mod tests {
             LaunchPolicy {
                 probe: OwnedGroup::probe,
                 spawn: spawn_then_fail,
+                diagnosis: None,
             },
         )
         .await;

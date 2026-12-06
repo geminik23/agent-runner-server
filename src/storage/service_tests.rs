@@ -33,6 +33,7 @@ fn admission(key: &str) -> ServiceAdmission {
         independent_new_sessions: false,
         resume_session_id: None,
         resume_native_id: None,
+        admitted_ms: 1000,
         deadline_ms: 10_000,
         retention_ms: None,
         max_outstanding: 8,
@@ -52,11 +53,81 @@ fn admission(key: &str) -> ServiceAdmission {
 
 fn success() -> Candidate {
     Candidate {
+        facts: Default::default(),
         state: TerminalState::Succeeded,
         details: json!({"output": "done"}),
         cleanup: CleanupState::Settled,
         disposition: SessionDisposition::Reusable,
     }
+}
+
+#[test]
+fn evidence_is_atomic_bounded_and_original_across_recovery_and_reopen() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("evidence.sqlite");
+    let mut store = SqliteStore::open(&path).unwrap();
+    let input = admission("crash");
+    store.service_admit(&input).unwrap();
+    let job = store.service_claim(1000).unwrap().unwrap();
+    store.service_launch(&job, 1001).unwrap();
+    let view = |store: &SqliteStore| {
+        store
+            .service_evidence(&input.namespace, &job.run_id, 1024)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(view(&store)["availability"], "pending");
+    store.connection.execute_batch("CREATE TRIGGER abort_finish BEFORE INSERT ON events WHEN NEW.kind='run.finished' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(store.service_finish(&job, &success(), 1002, 1024).is_err());
+    assert_eq!(view(&store)["availability"], "pending");
+    store
+        .connection
+        .execute_batch("DROP TRIGGER abort_finish")
+        .unwrap();
+    store.service_recover(1003).unwrap();
+    let original = view(&store);
+    assert_eq!(original["state"], "interrupted");
+    let e = &original["evidence"];
+    assert_eq!(e["phase"], "recovery");
+    assert_eq!(e["dispatch"], "started_or_unknown");
+    assert_eq!(e["cleanup"], "uncertain");
+    assert_eq!(e["error"]["code"], "interrupted");
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(original, view(&store));
+    let before = store
+        .get_result(&input.namespace, &job.run_id)
+        .unwrap()
+        .unwrap()
+        .payload;
+    // A stored result may have no evidence. Never infer it from the payload.
+    store
+        .connection
+        .execute("UPDATE results SET evidence=NULL", [])
+        .unwrap();
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let legacy = view(&store);
+    assert_eq!(legacy["availability"], "available");
+    assert!(legacy["evidence"].is_null());
+    assert_eq!(
+        store
+            .get_result(&input.namespace, &job.run_id)
+            .unwrap()
+            .unwrap()
+            .payload,
+        before
+    );
+    assert!(
+        store
+            .service_replay(
+                &input.namespace,
+                &input.idempotency_key,
+                &input.normalized_request
+            )
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -442,6 +513,7 @@ fn queued_unstarted_session_does_not_block_settlement_of_uncertain_native_state(
     let job = store.service_claim(1000).unwrap().unwrap();
     store.service_launch(&job, 1001).unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({}),
         cleanup: CleanupState::Uncertain,
@@ -483,6 +555,7 @@ fn parallel_unidentified_sessions_require_complete_verified_batch_before_settlem
     let job_b = store.service_claim(1002).unwrap().unwrap();
     store.service_launch(&job_b, 1003).unwrap();
     let uncertain = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({}),
         cleanup: CleanupState::Uncertain,
@@ -945,6 +1018,7 @@ fn completion_intents_cover_queued_cancel_timeout_and_prelaunch_failure() {
             "failed" => {
                 let job = store.service_claim(1000).unwrap().unwrap();
                 let candidate = Candidate {
+                    facts: Default::default(),
                     state: TerminalState::Failed,
                     details: json!({"error":"prelaunch"}),
                     cleanup: CleanupState::Settled,
@@ -953,6 +1027,15 @@ fn completion_intents_cover_queued_cancel_timeout_and_prelaunch_failure() {
                 store.service_finish(&job, &candidate, 1001, 1024).unwrap();
             }
             _ => unreachable!(),
+        }
+        let view = store
+            .service_evidence(&input.namespace, &run.run_id, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view["evidence"]["dispatch"], "proven_unstarted");
+        if state != "failed" {
+            assert_eq!(view["evidence"]["phase"], "queue");
+            assert_eq!(view["evidence"]["error"]["code"], state);
         }
         let deliveries = store.get_deliveries(&input.namespace, &run.run_id).unwrap();
         assert_eq!(deliveries.len(), 1, "{state}");
@@ -1115,12 +1198,19 @@ fn completion_filter_uses_result_limit_failure_not_backend_success() {
     let job = store.service_claim(1000).unwrap().unwrap();
     store.service_launch(&job, 1001).unwrap();
     let large = Candidate {
+        facts: Default::default(),
         state: TerminalState::Succeeded,
         details: json!({"output":"x".repeat(1024)}),
         cleanup: CleanupState::Settled,
         disposition: SessionDisposition::Uncertain,
     };
     store.service_finish(&job, &large, 1002, 128).unwrap();
+    let view = store
+        .service_evidence(&input.namespace, &run.run_id, 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view["evidence"]["error"]["code"], "result_limit_exceeded");
+    assert_eq!(view["evidence"]["output_omitted"], true);
     let deliveries = store.get_deliveries(&input.namespace, &run.run_id).unwrap();
     assert_eq!(deliveries.len(), 1);
     let payload: serde_json::Value = serde_json::from_slice(&deliveries[0].payload).unwrap();
@@ -1600,6 +1690,7 @@ fn validation_failure_reason_survives_result_encoding_limit() {
     let job = store.service_claim(1000).unwrap().unwrap();
     store.service_launch(&job, 1001).unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({"validation":{"status":"failed","reason":"schema_mismatch"},"warnings":["x".repeat(1000)],"warning_observation":"partial"}),
         cleanup: CleanupState::Settled,
@@ -1671,6 +1762,7 @@ fn finish_before_launch(store: &mut SqliteStore, job: &crate::storage::service::
         .service_finish(
             job,
             &Candidate {
+                facts: Default::default(),
                 state: TerminalState::Failed,
                 details: json!({"error":"fixture"}),
                 cleanup: CleanupState::Settled,
@@ -1899,6 +1991,7 @@ fn uncertain_materialization_is_quarantined_until_explicit_operator_settlement()
     store.workspace_mark_materialization(&job).unwrap();
     let directory = plan.materialize(&job.session_id, None).unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({"error":"fixture"}),
         cleanup: CleanupState::Uncertain,
@@ -1913,6 +2006,9 @@ fn uncertain_materialization_is_quarantined_until_explicit_operator_settlement()
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
+    let quarantine = store.quarantine_summary().unwrap();
+    assert_eq!(quarantine.counts["workspace"], 1);
+    assert!(quarantine.workspaces.contains("scratch"));
     assert!(held && uncertain);
     assert!(
         store
@@ -2267,6 +2363,7 @@ fn finish_bound_with(
         .service_event(&job, "run.session", b"{}", Some(&session), 8)
         .unwrap();
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Failed,
         details: json!({"error": "cli_execution_failed"}),
         cleanup,
@@ -2279,7 +2376,12 @@ fn finish_bound_with(
 #[test]
 fn settled_cleanup_keeps_only_the_failed_session_reserved() {
     let mut store = SqliteStore::open_in_memory().unwrap();
+    store.configure_capacity(capacity_policy(1, None)).unwrap();
     let session = finish_bound_with(&mut store, "failed", "native-failed", CleanupState::Settled);
+    assert_eq!(
+        store.quarantine_summary().unwrap().counts["session_only"],
+        1
+    );
     // No process from the run remains, so other new sessions in the realm are admitted and launched.
     assert!(matches!(
         store.service_admit(&admission("other")),
@@ -2354,6 +2456,7 @@ fn the_started_process_is_recorded_once_and_listed_with_the_quarantine() {
         ));
     }
     let candidate = Candidate {
+        facts: Default::default(),
         state: TerminalState::Cancelled,
         details: json!({}),
         cleanup: CleanupState::Uncertain,
@@ -2363,4 +2466,593 @@ fn the_started_process_is_recorded_once_and_listed_with_the_quarantine() {
     let listed = store.quarantined_runs().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].process.as_ref(), Some(&record));
+}
+
+fn input_policy(ms: Option<i64>) -> super::inputs::InputPolicy {
+    super::inputs::InputPolicy {
+        key: zeroize::Zeroizing::new([37; 32]),
+        retention_ms: ms,
+    }
+}
+
+#[test]
+fn input_expiration_is_atomic_and_preserves_digest_after_restart() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("retention");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(Some(10)))).unwrap();
+    let mut a = admission("private");
+    a.manifest = br#"{"version":2,"prompt":"private"}"#.to_vec();
+    db.service_admit(&a).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    db.service_prepare_prompt(&job, "private", 4096, a.skill_bounds, 1001)
+        .unwrap()
+        .unwrap();
+    let copies = |db: &SqliteStore| {
+        db.connection.query_row("SELECT length(normalized_request)>0,length(manifest)>0,EXISTS(SELECT 1 FROM attempt_prompt_snapshots) FROM runs WHERE run_id=?1",[&job.run_id],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).unwrap()
+    };
+    db.run_retention_maintenance(20000).unwrap();
+    assert_eq!(copies(&db), (true, true, true));
+    db.service_launch(&job, 1002).unwrap();
+    db.service_event(
+        &job,
+        "run.session",
+        b"{}",
+        Some(&SessionRef {
+            runtime: "dummy".into(),
+            state_realm: "dummy".into(),
+            native_id: "native".into(),
+        }),
+        8,
+    )
+    .unwrap();
+    db.service_finish(&job, &success(), 1003, 1024).unwrap();
+    db.run_retention_maintenance(1012).unwrap();
+    assert_eq!(copies(&db), (true, true, true));
+    db.connection.execute_batch("CREATE TRIGGER fail_purge BEFORE UPDATE OF purged ON input_retention BEGIN SELECT RAISE(ABORT,'fault'); END").unwrap();
+    assert!(db.run_retention_maintenance(1013).is_err());
+    assert_eq!(copies(&db), (true, true, true));
+    db.connection
+        .execute_batch("DROP TRIGGER fail_purge")
+        .unwrap();
+    drop(db);
+    let mut db = SqliteStore::open(&path).unwrap();
+    assert!(db.configure_inputs(None).is_err());
+    assert!(
+        db.service_replay(&a.namespace, &a.idempotency_key, &a.normalized_request)
+            .is_err()
+    );
+    db.configure_inputs(Some(input_policy(None))).unwrap();
+    db.run_retention_maintenance(1013).unwrap();
+    db.run_retention_maintenance(0).unwrap();
+    assert_eq!(copies(&db), (false, false, false));
+    assert!(matches!(
+        db.service_admit(&a),
+        Ok(AdmissionOutcome::Existing(_))
+    ));
+    a.normalized_request.push(1);
+    assert!(matches!(
+        db.service_admit(&a),
+        Err(StorageError::IdempotencyConflict)
+    ));
+    assert!(db.get_result(&a.namespace, &job.run_id).unwrap().is_some());
+    let mut resume = admission("resume");
+    resume.resume_session_id = Some(job.session_id);
+    assert!(matches!(
+        db.service_admit(&resume),
+        Ok(AdmissionOutcome::Accepted(_))
+    ));
+    assert_eq!(
+        db.connection
+            .query_row("SELECT count(*) FROM input_retention", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    db.connection
+        .execute_batch("UPDATE input_retention SET normalization=2")
+        .unwrap();
+    assert!(matches!(
+        db.service_admit(&a),
+        Err(StorageError::InvalidState)
+    ));
+    assert!(db.configure_inputs(Some(input_policy(None))).is_err());
+}
+
+#[test]
+fn input_expiration_waits_for_delivery_and_quarantine() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_inputs(Some(input_policy(Some(1)))).unwrap();
+    let a = admission("inbox");
+    db.service_admit(&a).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    bind_completion(&db, &job.run_id, "delivery", "inbox", r#"["succeeded"]"#);
+    db.service_launch(&job, 1001).unwrap();
+    db.service_event(
+        &job,
+        "run.session",
+        b"{}",
+        Some(&SessionRef {
+            runtime: "dummy".into(),
+            state_realm: "dummy".into(),
+            native_id: "native".into(),
+        }),
+        8,
+    )
+    .unwrap();
+    db.service_finish(&job, &success(), 1002, 1024).unwrap();
+    finish_bound_with(&mut db, "reserved", "protected", CleanupState::Uncertain);
+    db.run_retention_maintenance(1010).unwrap();
+    let remaining = |db: &SqliteStore| {
+        db.connection
+            .query_row(
+                "SELECT count(*) FROM input_retention WHERE purged=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(remaining(&db), 2);
+    db.completion_maintenance(12000).unwrap();
+    db.run_retention_maintenance(12000).unwrap();
+    assert_eq!(remaining(&db), 1);
+    assert_eq!(db.quarantine_summary().unwrap().counts["realm"], 1);
+    assert_eq!(
+        db.get_run(&a.namespace, &job.run_id)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn reopening_without_observations_preserves_bytes_and_does_not_enroll_old_runs() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("old");
+    let mut db = SqliteStore::open(&path).unwrap();
+    let a = admission("legacy");
+    db.service_admit(&a).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    db.service_launch(&job, 1001).unwrap();
+    db.service_finish(&job, &success(), 1002, 1024).unwrap();
+    let result = db.get_result(&a.namespace, &job.run_id).unwrap().unwrap();
+    db.connection
+        .execute("DELETE FROM run_observations", [])
+        .unwrap();
+    drop(db);
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(Some(1)))).unwrap();
+    db.run_retention_maintenance(20000).unwrap();
+    let meta = db
+        .run_observations(&a.namespace, &job.run_id, true, 128, 16384)
+        .unwrap()
+        .unwrap();
+    assert_eq!(meta["recorded"], false);
+    assert!(meta["usage"].is_null());
+    assert!(meta["profile"]["revision"].is_null());
+    assert_eq!(
+        db.get_result(&a.namespace, &job.run_id)
+            .unwrap()
+            .unwrap()
+            .payload,
+        result.payload
+    );
+    assert!(matches!(
+        db.service_admit(&a),
+        Ok(AdmissionOutcome::Existing(_))
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capacity_distinguishes_conflict_from_worker_occupancy() {
+    let temp = tempdir().unwrap();
+    let registry = workspace_registry(temp.path());
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    for (key, path) in [
+        ("long", "alias_a"),
+        ("overlap", "sub_a"),
+        ("independent", "read_b"),
+    ] {
+        let mut a = workspace_admission(key, path, &registry);
+        if key == "independent" {
+            a.state_realm = "other".into();
+        }
+        db.service_admit(&a).unwrap();
+    }
+    let first = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(db.occupancy().unwrap(), (2, 1));
+    let short = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(short.workspace_id, "read_b");
+    finish_before_launch(&mut db, &short);
+    assert_eq!(db.occupancy().unwrap(), (1, 1));
+    assert!(db.service_claim(1001).unwrap().is_none());
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    finish_before_launch(&mut db, &first);
+    let next = db.service_claim(1002).unwrap().unwrap();
+    assert_eq!(next.workspace_id, "sub_a");
+    finish_before_launch(&mut db, &next);
+    let queue = |j: &crate::storage::service::ClaimedJob| {
+        db.run_observations(&j.namespace, &j.run_id, false, 128, 16384)
+            .unwrap()
+            .unwrap()["timing"]["queue_ms"]
+            .as_u64()
+            .unwrap()
+    };
+    eprintln!(
+        "independent={}ms overlapping={}ms",
+        queue(&short),
+        queue(&next)
+    );
+    assert!(queue(&next) >= 12);
+    assert_eq!(db.occupancy().unwrap(), (0, 0));
+}
+
+fn capacity_policy(limit: i64, timeout: Option<i64>) -> super::capacity::CapacityPolicy {
+    super::capacity::CapacityPolicy {
+        groups: [("shared".into(), limit)].into(),
+        profiles: [
+            ("profile".into(), "shared".into()),
+            ("other".into(), "shared".into()),
+        ]
+        .into(),
+        queue_timeout_ms: timeout,
+    }
+}
+
+#[test]
+fn capacity_is_shared_across_profiles_and_namespaces_and_skips_blocked_jobs() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    let a = admission("a");
+    let mut b = admission("b");
+    b.namespace.client_id = "second".into();
+    b.profile_id = "other".into();
+    b.state_realm = "other".into();
+    let mut c = admission("c");
+    c.profile_id = "independent".into();
+    c.state_realm = "third".into();
+    for input in [&a, &b, &c] {
+        db.service_admit(input).unwrap();
+    }
+    let first = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(first.profile_id, "profile");
+    let third = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(third.profile_id, "independent");
+    assert!(db.service_claim(1000).unwrap().is_none());
+    let usage = db.group_usage().unwrap();
+    assert_eq!((usage["shared"].held, usage["shared"].queued), (1, 1));
+    assert!(matches!(
+        db.service_admit(&b).unwrap(),
+        AdmissionOutcome::Existing(_)
+    ));
+    assert!(db.service_launch(&first, 1000).unwrap());
+    db.service_stop(&a.namespace, &first.run_id, StopCause::Cancelled, 1001)
+        .unwrap();
+    assert!(db.service_claim(1001).unwrap().is_none());
+    db.service_finish(&first, &success(), 1002, 4096).unwrap();
+    let second = db.service_claim(1003).unwrap().unwrap();
+    assert_eq!(second.namespace, b.namespace);
+    assert_eq!(db.group_usage().unwrap()["shared"].held, 1);
+}
+
+#[test]
+fn capacity_recovery_preserves_uncertain_slots_until_offline_settlement() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("db");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(2, None)).unwrap();
+    for key in ["first", "second", "third"] {
+        let mut a = admission(key);
+        a.state_realm = key.to_string();
+        db.service_admit(&a).unwrap();
+    }
+    let first = db.service_claim(1000).unwrap().unwrap();
+    let second = db.service_claim(1000).unwrap().unwrap();
+    for job in [&first, &second] {
+        assert!(db.service_launch(job, 1001).unwrap());
+    }
+    drop(db);
+    let mut db = SqliteStore::open(&path).unwrap();
+    assert!(db.configure_capacity(Default::default()).is_err());
+    let mut moved = capacity_policy(1, None);
+    moved.groups.insert("new".into(), 2);
+    moved.profiles.insert("profile".into(), "new".into());
+    assert!(db.verify_capacity(&moved).is_err());
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    db.service_recover(1002).unwrap();
+    let usage = db.group_usage().unwrap();
+    assert_eq!((usage["shared"].held, usage["shared"].quarantined), (2, 2));
+    for job in [&first, &second] {
+        assert!(db.service_claim(1003).unwrap().is_none());
+        assert!(
+            db.abandon_unbound_session(&job.namespace, &job.run_id)
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        db.service_claim(1004).unwrap().unwrap().state_realm,
+        "third"
+    );
+}
+
+#[test]
+fn queue_deadline_is_consumed_only_by_the_first_claim_and_survives_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(1, Some(50))).unwrap();
+    let first = admission("a");
+    let second = admission("b");
+    db.service_admit(&first).unwrap();
+    let AdmissionOutcome::Accepted(waiting) = db.service_admit(&second).unwrap() else {
+        panic!()
+    };
+    let old = db.service_claim(1049).unwrap().unwrap();
+    assert_eq!(db.service_deadline_maintenance(1049).unwrap(), Some(1050));
+    drop(db);
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    db.service_recover(1050).unwrap();
+    assert_eq!(db.service_deadline_maintenance(1050).unwrap(), Some(10_000));
+    let next = db.service_claim(1051).unwrap().unwrap();
+    assert_eq!(next.run_id, old.run_id);
+    assert_ne!(next.claim_token, old.claim_token);
+    assert!(db.service_launch(&next, 1060).unwrap());
+    let v = db
+        .service_evidence(&second.namespace, &waiting.run_id, 4096)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["state"], "timed_out");
+    assert_eq!(v["evidence"]["phase"], "queue");
+    assert_eq!(v["evidence"]["dispatch"], "proven_unstarted");
+    assert!(matches!(
+        db.service_admit(&second).unwrap(),
+        AdmissionOutcome::Existing(_)
+    ));
+}
+
+#[test]
+fn queue_deadline_excludes_expired_candidates_beyond_the_maintenance_page() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(super::capacity::CapacityPolicy {
+        queue_timeout_ms: Some(10),
+        ..Default::default()
+    })
+    .unwrap();
+    for i in 0..66 {
+        let mut a = admission(&format!("expire-{i}"));
+        a.max_outstanding = 80;
+        db.service_admit(&a).unwrap();
+    }
+    assert!(db.service_claim(1010).unwrap().is_none());
+    assert_eq!(db.service_deadline_maintenance(1010).unwrap(), None);
+    assert_eq!(db.occupancy().unwrap(), (0, 0));
+    for sql in [
+        "SELECT count(*) FROM results",
+        "SELECT count(*) FROM events WHERE kind='run.finished'",
+        "SELECT count(*) FROM runs WHERE state='timed_out'",
+        "SELECT count(*) FROM sessions WHERE reserved_run_id IS NULL",
+        "SELECT count(*) FROM attempts WHERE spawn_intent=0",
+    ] {
+        assert_eq!(
+            db.connection
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            66
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capacity_skips_a_full_group_without_bypassing_workspace_order() {
+    let temp = tempdir().unwrap();
+    let registry = workspace_registry(temp.path());
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    for (key, path, profile) in [
+        ("holder", "read_b", "profile"),
+        ("waiting", "alias_a", "other"),
+        ("later", "sub_a", "free"),
+    ] {
+        let mut a = workspace_admission(key, path, &registry);
+        a.profile_id = profile.into();
+        db.service_admit(&a).unwrap();
+    }
+    let holder = db.service_claim(1000).unwrap().unwrap();
+    assert!(db.service_claim(1001).unwrap().is_none());
+    finish_before_launch(&mut db, &holder);
+    let waiting = db.service_claim(1002).unwrap().unwrap();
+    assert_eq!(waiting.profile_id, "other");
+    assert!(db.service_claim(1003).unwrap().is_none());
+    finish_before_launch(&mut db, &waiting);
+    assert_eq!(db.service_claim(1004).unwrap().unwrap().profile_id, "free");
+}
+
+#[test]
+fn capacity_concurrent_claims_share_the_same_sqlite_reservation() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("claims.sqlite");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    for name in ["a", "b"] {
+        let mut a = admission(name);
+        a.state_realm = name.to_string();
+        db.service_admit(&a).unwrap();
+    }
+    let mut other = SqliteStore::open(&path).unwrap();
+    other.configure_capacity(capacity_policy(1, None)).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            barrier.wait();
+            db.service_claim(1000).unwrap()
+        });
+        barrier.wait();
+        let b = other.service_claim(1000).unwrap();
+        assert_ne!(a.join().unwrap().is_some(), b.is_some());
+    });
+    assert_eq!(db.occupancy().unwrap(), (1, 1));
+}
+
+#[test]
+fn capacity_claim_rollback_preserves_the_deadline_and_replay_at_saturation() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(capacity_policy(1, Some(50))).unwrap();
+    let mut a = admission("first");
+    a.max_outstanding = 1;
+    let AdmissionOutcome::Accepted(run) = db.service_admit(&a).unwrap() else {
+        panic!()
+    };
+    let mut b = admission("second");
+    b.max_outstanding = 1;
+    assert!(matches!(db.service_admit(&b), Err(StorageError::QueueFull)));
+    assert!(matches!(
+        db.service_admit(&a),
+        Ok(AdmissionOutcome::Existing(_))
+    ));
+    db.connection.execute_batch("CREATE TEMP TRIGGER reject_claim BEFORE UPDATE OF state ON runs WHEN NEW.state='preparing' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(db.service_claim(1049).is_err());
+    let usage = db.group_usage().unwrap();
+    assert_eq!((usage["shared"].held, usage["shared"].queued), (0, 1));
+    assert_eq!(db.service_deadline_maintenance(1049).unwrap(), Some(1050));
+    assert!(db.service_claim(1050).unwrap().is_none());
+    assert_eq!(
+        db.get_run(&a.namespace, &run.run_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "timed_out"
+    );
+    assert!(db.group_usage().unwrap().is_empty());
+}
+
+#[test]
+fn queue_deadline_clamps_and_wins_at_cancel_boundary() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    let policy = capacity_policy(1, Some(30));
+    assert_eq!(policy.queue_deadline(1000, 1010).unwrap(), Some(1010));
+    assert!(policy.queue_deadline(i64::MAX - 1, i64::MAX).is_err());
+    db.configure_capacity(policy).unwrap();
+    for (time, expected) in [(1029, StopCause::Cancelled), (1030, StopCause::TimedOut)] {
+        let a = admission(&format!("cancel-{time}"));
+        let AdmissionOutcome::Accepted(run) = db.service_admit(&a).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            db.service_stop(&a.namespace, &run.run_id, StopCause::Cancelled, time)
+                .unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            db.service_stop(&a.namespace, &run.run_id, StopCause::Cancelled, time + 1)
+                .unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn metadata_limits_and_clock_discontinuities_do_not_change_results() {
+    use crate::observations::{Kind, Measurement, Scope, Usage};
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    let mut a = admission("redact");
+    a.profile_revision = "/internal/secret".into();
+    db.service_admit(&a).unwrap();
+    db.service_recover(500).unwrap();
+    let job = db.service_claim(900).unwrap().unwrap();
+    let mut u = Usage::unavailable();
+    for n in 0..16 {
+        u.record(
+            Measurement {
+                source: "credits".into(),
+                scope: Scope::Step,
+                kind: Kind::Delta,
+                credits: Some(n),
+                tokens: None,
+                cost: None,
+                model: Some(format!("model-{n}")),
+                zero_origin: None,
+            },
+            false,
+        );
+    }
+    job.observations.usage(u);
+    db.service_launch(&job, 901).unwrap();
+    db.service_finish(&job, &success(), 902, 1024).unwrap();
+    let view = |limit| {
+        db.run_observations(&a.namespace, &job.run_id, false, 128, limit)
+            .unwrap()
+            .unwrap()
+    };
+    let full = view(16384);
+    assert_eq!(full["usage"]["observations"].as_array().unwrap().len(), 16);
+    assert!(full["timing"]["total_ms"].is_null() && full["timing"]["queue_ms"].is_null());
+    assert!(full["profile"]["revision"].is_null());
+    assert!(!full.to_string().contains("secret"));
+    let small = view(1024);
+    assert_eq!(small["usage"]["omitted"], true);
+    assert_eq!(small["state"], "succeeded");
+    assert_eq!(view(16384), full);
+}
+
+#[test]
+fn digest_is_separated_by_namespace_and_not_recomputed_on_replay() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_inputs(Some(input_policy(Some(1)))).unwrap();
+    let a = admission("same");
+    let mut b = admission("same");
+    b.namespace.client_id = "other".into();
+    b.state_realm = "another".into();
+    for input in [&a, &b] {
+        db.service_admit(input).unwrap();
+        assert!(matches!(
+            db.service_admit(input),
+            Ok(AdmissionOutcome::Existing(_))
+        ));
+    }
+    assert_eq!(
+        db.connection
+            .query_row(
+                "SELECT count(DISTINCT digest) FROM input_retention",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn initial_schema_enforces_attempt_result_and_terminal_constraints() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let mut input = admission("schema-boundaries");
+    input.manifest = br#"{"version":2}"#.to_vec();
+    store.service_admit(&input).unwrap();
+    let job = store.service_claim(1_000).unwrap().unwrap();
+    store
+        .service_prepare_prompt(&job, "fixture", 4096, input.skill_bounds, 1_001)
+        .unwrap()
+        .unwrap();
+    store.service_launch(&job, 1_002).unwrap();
+    store.service_finish(&job, &success(), 1_003, 1024).unwrap();
+    for sql in [
+        "UPDATE attempts SET process_pid=42",
+        "UPDATE attempts SET process_pid=1,process_start='invalid'",
+        "UPDATE results SET evidence=zeroblob(2049)",
+        "UPDATE run_observations SET terminal=zeroblob(16385)",
+        "UPDATE attempt_prompt_snapshots SET prompt=X'00'",
+        "INSERT INTO events SELECT owner_id,client_id,run_id,'second-finish',999,'run.finished',X'' FROM runs",
+    ] {
+        let error = store.connection.execute(sql, []).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(store.connection.execute("INSERT INTO events SELECT owner_id,client_id,run_id,'other',999,'other',X'' FROM runs",[]).unwrap(),1);
 }

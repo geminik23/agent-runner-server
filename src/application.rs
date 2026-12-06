@@ -37,6 +37,7 @@ use crate::{
     storage::{
         AdmissionOutcome, EventSummary, Namespace, RunSummary, SqliteStore, StorageError,
         StoredResult, TerminalState,
+        evidence::Facts,
         service::{Candidate, ClaimedJob, ServiceAdmission, ServiceClock, StopCause},
     },
     workspace::{
@@ -63,7 +64,7 @@ pub struct RunLimits {
 }
 
 impl RunLimits {
-    fn validate(&self) -> Result<(), ServiceError> {
+    pub(crate) fn validate(&self) -> Result<(), ServiceError> {
         if self.max_outstanding == 0
             || self.max_workers == 0
             || self.database_queue == 0
@@ -105,6 +106,13 @@ impl RetentionConfig {
         i64::try_from(self.result_event_retention_ms)
             .map_err(|_| ServiceError::InvalidConfiguration)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct ServicePolicies {
+    pub retention: Option<RetentionConfig>,
+    pub inputs: Option<crate::storage::inputs::InputPolicy>,
+    pub capacity: crate::storage::capacity::CapacityPolicy,
 }
 
 /// Binds an approved profile to a backend and its native state realm.
@@ -185,6 +193,8 @@ struct Manifest {
     policy_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspacePlan>,
     #[serde(default)]
@@ -254,7 +264,14 @@ impl Database {
     }
 }
 
+#[derive(Clone)]
+struct Check {
+    at: std::time::Instant,
+    wall_ms: Option<i64>,
+    failure: Option<Facts>,
+}
 struct Shared {
+    checks: Mutex<HashMap<String, Check>>,
     database: Database,
     access: Arc<ClientAccessControl>,
     profiles: Arc<HashMap<String, BackendProfile>>,
@@ -271,6 +288,124 @@ struct Shared {
     shutdown: CancellationToken,
     available: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OperatorView {
+    Live,
+    Ready,
+    Status,
+    Profiles,
+    Quarantine,
+}
+
+impl Check {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < Duration::from_secs(60)
+    }
+}
+
+impl Shared {
+    fn operator_report(
+        &self,
+        store: &SqliteStore,
+        registry: &HashMap<String, crate::access::ExecutionProfile>,
+        view: OperatorView,
+        budget: usize,
+    ) -> Result<Value, AccessError> {
+        let (queued, busy) = store.occupancy()?;
+        let saturated = queued + busy >= self.limits.max_outstanding;
+        if view == OperatorView::Status {
+            return Ok(json!({
+                "queued":queued,"workers_busy":busy,"max_workers":self.limits.max_workers,
+                "max_outstanding":self.limits.max_outstanding,"workers_full":busy>=self.limits.max_workers,
+                "saturated":saturated,"queue_timeout_ms":store.capacity.queue_timeout_ms
+            }));
+        }
+        let checks = self
+            .checks
+            .lock()
+            .map_err(|_| AccessError::Unavailable)?
+            .clone();
+        if view == OperatorView::Ready {
+            let available = self.available.load(Ordering::Acquire) && !self.shutdown.is_cancelled();
+            let status = if !available {
+                "unavailable"
+            } else if checks.values().any(|c| c.fresh() && c.failure.is_some()) {
+                "degraded"
+            } else {
+                "healthy"
+            };
+            return Ok(
+                json!({"status":status,"accepting_runs":available && !saturated,"saturated":saturated}),
+            );
+        }
+        let quarantine = store.quarantine_summary()?;
+        let groups = if view == OperatorView::Profiles && !store.capacity.groups.is_empty() {
+            store.group_usage()?
+        } else {
+            HashMap::new()
+        };
+        let mut profiles: Vec<_> = self.profiles.values().collect();
+        profiles.sort_by_key(|p| &p.profile_id);
+        let mut items = Vec::new();
+        let mut remaining = budget.saturating_sub(512);
+        let mut omitted = false;
+        for profile in profiles {
+            let id = &profile.profile_id;
+            if crate::observations::public_label(id).is_none() {
+                omitted = true;
+                continue;
+            }
+            let Some(registered) = registry.get(id) else {
+                continue;
+            };
+            let workspace = !registered.workspaces().is_disjoint(&quarantine.workspaces);
+            let realm = quarantine
+                .realms
+                .contains(&(registered.runtime().to_owned(), profile.state_realm.clone()));
+            let origin = quarantine.profiles.contains(id);
+            if view == OperatorView::Quarantine && !origin && !realm && !workspace {
+                continue;
+            }
+            let mut item = json!({"profile_id":id,"realm_restricted":realm,"workspace_id_held":workspace,"has_quarantined_run":origin});
+            if view == OperatorView::Profiles {
+                if let Some(group) = store.capacity.profiles.get(id) {
+                    let limit = store.capacity.groups[group];
+                    let usage = groups.get(group);
+                    let held = usage.map_or(0, |u| u.held);
+                    item["capacity"] = json!({
+                        "max_concurrent":limit, "held":held, "full":held>=limit,
+                        "queued":usage.map_or(0, |u| u.queued),
+                        "quarantined":usage.map_or(0, |u| u.quarantined)
+                    });
+                }
+                let last = checks.get(id);
+                let current = last.filter(|c| c.fresh());
+                item["checked_ms"] = json!(last.and_then(|v| v.wall_ms));
+                item["status"] = json!(match current {
+                    None => "unknown",
+                    Some(c) if c.failure.is_some() => "failed",
+                    Some(_) => "passed",
+                });
+                item["reason"] = match current {
+                    None if last.is_none() => json!("unchecked"),
+                    None => json!("stale"),
+                    Some(c) => c.failure.map_or(Value::Null, |f| f.reason()),
+                };
+            }
+            let size = item.to_string().len() + 1;
+            if items.len() == 128 || size > remaining {
+                omitted = true;
+                break;
+            }
+            remaining -= size;
+            items.push(item);
+        }
+        Ok(
+            json!({"profiles":items,"omitted":omitted,"counts":quarantine.counts,"saturated":saturated}),
+        )
+    }
 }
 
 /// Owns the workers and the exclusive service guard for one SQLite database.
@@ -330,6 +465,35 @@ impl RunService {
         retention: Option<RetentionConfig>,
         workspaces: Option<WorkspaceConfig>,
     ) -> Result<Self, ServiceError> {
+        Self::open_with_policies(
+            path,
+            access,
+            profiles,
+            limits,
+            delivery,
+            ServicePolicies {
+                retention,
+                ..Default::default()
+            },
+            workspaces,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_policies(
+        path: impl AsRef<Path>,
+        access: Arc<ClientAccessControl>,
+        profiles: Vec<BackendProfile>,
+        limits: RunLimits,
+        delivery: Option<crate::delivery::DeliveryConfig>,
+        policies: ServicePolicies,
+        workspaces: Option<WorkspaceConfig>,
+    ) -> Result<Self, ServiceError> {
+        let ServicePolicies {
+            retention,
+            inputs,
+            capacity,
+        } = policies;
         limits.validate()?;
         let workspaces = workspaces
             .map(|config| WorkspaceRegistry::prepare(config, Path::new(".")))
@@ -386,7 +550,11 @@ impl RunService {
         let path = path.as_ref().to_path_buf();
         let registry = workspaces.clone();
         let (store, guard, workspace_guard) = tokio::task::spawn_blocking(move || {
-            open_owned_store(&path, registry.as_deref(), &states)
+            let (mut store, guard, workspace) =
+                open_owned_store(&path, registry.as_deref(), &states, Some(&capacity))?;
+            store.configure_inputs(inputs)?;
+            store.configure_capacity(capacity)?;
+            Ok::<_, ServiceError>((store, guard, workspace))
         })
         .await
         .map_err(|_| ServiceError::Unavailable)??;
@@ -479,6 +647,7 @@ impl RunService {
         let (changes, _) = watch::channel(0_u64);
         let intake = Arc::new(Semaphore::new(limits.database_queue));
         let shared = Arc::new(Shared {
+            checks: Mutex::default(),
             database,
             access,
             profiles: Arc::new(profile_map),
@@ -651,6 +820,13 @@ impl RunHandle {
                             let profile = profiles
                                 .get(approved.profile_id())
                                 .ok_or(AccessError::Forbidden)?;
+                            let native = profile.backend.native_result_schema();
+                            if native.is_some() != request.native_output
+                                || (request.native_output
+                                    && request.result_schema.as_ref() != native)
+                            {
+                                return Err(AccessError::InvalidRequest);
+                            }
                             let metadata = profile.backend.metadata();
                             if metadata.runtime != approved.runtime()
                                 || metadata.runtime.len().saturating_add(
@@ -691,6 +867,7 @@ impl RunHandle {
                                     crate::storage::skills::POLICY_REVISION.to_owned(),
                                 ),
                                 result_schema: request.result_schema.clone(),
+                                native_output: request.native_output,
                                 workspace: workspace.clone(),
                                 independent_new_sessions,
                             };
@@ -722,6 +899,7 @@ impl RunHandle {
                                     resume_native_id: approved
                                         .resume_native_id()
                                         .map(str::to_owned),
+                                    admitted_ms: now,
                                     deadline_ms,
                                     retention_ms,
                                     max_outstanding: limits.max_outstanding,
@@ -945,6 +1123,100 @@ impl RunHandle {
                 Ok((grant, profile.backend.metadata()))
             })
             .collect()
+    }
+
+    pub(crate) fn output_capabilities(
+        &self,
+        client: &AuthenticatedClient,
+    ) -> Result<Value, ServiceError> {
+        let mut profiles = Vec::new();
+        for (grant, metadata) in self.allowed_profiles(client)? {
+            let backend = &self.shared.profiles[&grant.profile_id].backend;
+            let native = backend.native_result_schema().is_some();
+            profiles.push(json!({"profile_id":grant.profile_id,"runtime":metadata.runtime,
+                "text":!native,"result_schema":self.shared.limits.max_result_bytes >= crate::validation::MIN_VALIDATED_RESULT_BYTES,
+                "native_output":if native {"required"} else {"unavailable"}}));
+        }
+        Ok(json!({"profiles":profiles}))
+    }
+
+    /// Read bounded terminal observations without retrieving the stored result payload.
+    pub async fn get_evidence(
+        &self,
+        client: &AuthenticatedClient,
+        run_id: &str,
+    ) -> Result<Option<Value>, ServiceError> {
+        let _intake = self.reserve_resource_call(run_id)?;
+        let access = Arc::clone(&self.shared.access);
+        let client = client.clone();
+        let run_id = run_id.to_owned();
+        let limit = self.shared.limits.max_event_bytes;
+        self.shared
+            .database
+            .call(move |store| {
+                access
+                    .with_permissions(&client, &[Scope::RunRead], |namespace, limits| {
+                        validate_resource_id(&run_id, limits)?;
+                        store
+                            .service_evidence(namespace, &run_id, limit)
+                            .map_err(Into::into)
+                    })
+                    .map_err(Into::into)
+            })
+            .await
+    }
+
+    pub(crate) async fn operations(
+        &self,
+        client: &AuthenticatedClient,
+        view: OperatorView,
+        budget: usize,
+    ) -> Result<Value, ServiceError> {
+        self.shared
+            .access
+            .check_scope(client, Scope::OperationsRead)?;
+        if view == OperatorView::Live {
+            return Ok(json!({"live":true}));
+        }
+        let shared = self.shared.clone();
+        let client = client.clone();
+        self.shared
+            .database
+            .call(move |store| {
+                shared
+                    .access
+                    .with_operator(&client, |registry| {
+                        shared.operator_report(store, registry, view, budget)
+                    })
+                    .map_err(Into::into)
+            })
+            .await
+    }
+
+    /// Returns only the pinned, authorized projection, never the input manifest.
+    pub async fn get_metadata(
+        &self,
+        client: &AuthenticatedClient,
+        run_id: &str,
+        budget: usize,
+    ) -> Result<Option<Value>, ServiceError> {
+        let _intake = self.reserve_resource_call(run_id)?;
+        let access = Arc::clone(&self.shared.access);
+        let client = client.clone();
+        let id = run_id.to_owned();
+        self.shared
+            .database
+            .call(move |store| {
+                access
+                    .with_run_reader(&client, |ns, limits, skills| {
+                        validate_resource_id(&id, limits)?;
+                        store
+                            .run_observations(ns, &id, skills, limits.max_identifier_bytes, budget)
+                            .map_err(Into::into)
+                    })
+                    .map_err(Into::into)
+            })
+            .await
     }
 
     /// Reads result availability without a race between independent status and result calls.
@@ -1376,9 +1648,18 @@ pub(crate) fn open_owned_store(
     path: &Path,
     registry: Option<&WorkspaceRegistry>,
     states: &[(String, PathBuf, PathBuf)],
+    capacity: Option<&crate::storage::capacity::CapacityPolicy>,
 ) -> Result<(SqliteStore, File, Option<WorkspaceOwnership>), ServiceError> {
+    if let Some(registry) = registry
+        && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        registry.check_new_database(states)?;
+    }
     let (guard, canonical) = lock_database(path)?;
     let readonly = SqliteStore::open_read_only(&canonical)?;
+    if let Some(policy) = capacity {
+        readonly.verify_capacity(policy)?;
+    }
     let mut owner = if let Some(registry) = registry {
         let owner = registry.acquire_owner(&canonical, states, &readonly)?;
         owner.verify(&readonly)?;
@@ -1847,6 +2128,16 @@ async fn finish_prelaunch_with_cleanup(
     reason: &'static str,
     cleanup: CleanupState,
 ) -> Result<(), ServiceError> {
+    finish_prelaunch_observed(shared, job, reason, cleanup, Facts::preparation(reason)).await
+}
+
+async fn finish_prelaunch_observed(
+    shared: &Shared,
+    job: &ClaimedJob,
+    reason: &'static str,
+    cleanup: CleanupState,
+    facts: Facts,
+) -> Result<(), ServiceError> {
     let job = job.clone();
     let limit = shared.limits.max_result_bytes;
     let shutdown = shared.shutdown.clone();
@@ -1865,6 +2156,7 @@ async fn finish_prelaunch_with_cleanup(
                 .service_finish(
                     &job,
                     &Candidate {
+                        facts,
                         state: TerminalState::Failed,
                         details: json!({"error": reason}),
                         cleanup,
@@ -1912,16 +2204,22 @@ async fn preflight_backend(
     shared: &Shared,
     job: &ClaimedJob,
     backend: &dyn ExecutionBackend,
-) -> Result<bool, ServiceError> {
+) -> Result<Option<Facts>, ServiceError> {
     let cancellation = shared.shutdown.child_token();
     let preflight = backend.preflight(cancellation.clone());
     tokio::pin!(preflight);
     loop {
         tokio::select! {
-            result = &mut preflight => return Ok(result.is_ok()),
-            _ = shared.shutdown.cancelled() => { cancellation.cancel(); return Ok(false); },
+            result = &mut preflight => {
+                let failure=result.err().map(|e| Facts::preflight(Some(&e)));
+                if !cancellation.is_cancelled() && let Ok(mut checks)=shared.checks.lock(){
+                    checks.insert(job.profile_id.clone(),Check {at:std::time::Instant::now(),wall_ms:now_ms().ok(),failure});
+                }
+                return Ok(failure);
+            },
+            _ = shared.shutdown.cancelled() => { cancellation.cancel(); return Ok(Some(Facts::preflight(None))); },
             _ = tokio::time::sleep(shared.limits.poll_interval) => {
-                if job_stopped(shared, job).await? { cancellation.cancel(); return Ok(false); }
+                if job_stopped(shared, job).await? { cancellation.cancel(); return Ok(Some(Facts::preflight(None))); }
             }
         }
     }
@@ -1948,6 +2246,9 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                 != Some(crate::storage::skills::COMPILER_REVISION)
                 || manifest.policy_revision.as_deref()
                     != Some(crate::storage::skills::POLICY_REVISION)))
+        || profile.backend.native_result_schema().is_some() != manifest.native_output
+        || (manifest.native_output
+            && profile.backend.native_result_schema() != manifest.result_schema.as_ref())
         || manifest.profile_revision != profile.revision
         || manifest.metadata() != job.metadata
         || profile.backend.metadata() != job.metadata
@@ -1985,10 +2286,18 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
             })
             .await?;
     }
-    if job_stopped(shared, &job).await?
-        || !preflight_backend(shared, &job, profile.backend.as_ref()).await?
-    {
+    if job_stopped(shared, &job).await? {
         return finish_prelaunch(shared, &job, "backend_compatibility_unavailable").await;
+    }
+    if let Some(facts) = preflight_backend(shared, &job, profile.backend.as_ref()).await? {
+        return finish_prelaunch_observed(
+            shared,
+            &job,
+            "backend_compatibility_unavailable",
+            CleanupState::Settled,
+            facts,
+        )
+        .await;
     }
     let journal_key = manifest.workspace.as_ref().map(|_| JournalKey {
         owner_id: job.namespace.owner_id.clone(),
@@ -2370,8 +2679,10 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
     let start_deadline = job.deadline_ms;
     let start_gate = Arc::clone(&shared.launch_gate);
     let start_shutdown = shared.shutdown.clone();
+    let observations = job.observations.clone();
     let mut backend_task = AbortOnDrop(tokio::spawn(async move {
-        let mut future = backend.execute(request, sink, backend_cancel);
+        let mut future =
+            backend.execute_observed(request, sink, backend_cancel, observations.clone());
         let gate = start_gate.lock().await;
         if start_shutdown.is_cancelled()
             || start_cancel.is_cancelled()
@@ -2379,6 +2690,7 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
         {
             return None;
         }
+        observations.handoff();
         let first = poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await;
         drop(gate);
         match first {
@@ -2603,9 +2915,12 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                 || result.run.metadata != job.metadata
                 || result.attempt.metadata != job.metadata
             {
+                job.observations
+                    .usage(crate::observations::Usage::unavailable());
                 uncertain_candidate("invalid_backend_observation")
             } else if !result_within_limit(&result, shared.limits.max_result_bytes) {
                 Candidate {
+                    facts: Facts::execution(&result).oversized(),
                     state: TerminalState::Failed,
                     details: json!({"error": "result_limit_exceeded"}),
                     cleanup: result.cleanup,
@@ -2631,6 +2946,7 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                 };
                 let validated = manifest.result_schema.is_some()
                     && matches!(&result.outcome, ExecutionOutcome::Succeeded { .. });
+                let facts = Facts::execution(&result);
                 let (state, details, output_omitted) = match result.outcome {
                     ExecutionOutcome::Succeeded { .. }
                         if validation_error == Some("validation_limit_exceeded") =>
@@ -2677,6 +2993,11 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                     };
                 }
                 Candidate {
+                    facts: if validated {
+                        facts.validated(validation_error)
+                    } else {
+                        facts
+                    },
                     state,
                     details,
                     cleanup: result.cleanup,
@@ -2802,6 +3123,7 @@ fn proven_unstarted_candidate(
         WarningObservation::Unavailable => "unavailable",
     };
     Some(Candidate {
+        facts: Facts::execution(result),
         state,
         details: json!({"outcome":outcome,"warnings":warnings,"warning_observation":observation}),
         cleanup: CleanupState::Settled,
@@ -2811,6 +3133,7 @@ fn proven_unstarted_candidate(
 
 fn uncertain_candidate(reason: &'static str) -> Candidate {
     Candidate {
+        facts: Facts::invalid_observation(reason),
         state: TerminalState::Failed,
         details: json!({"error": reason}),
         cleanup: CleanupState::Uncertain,
@@ -2904,5 +3227,21 @@ async fn collect_events(
             cancellation.cancel();
             return false;
         }
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::Check;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stale_checks_do_not_depend_on_wall_clock() {
+        let check = Check {
+            at: Instant::now() - Duration::from_secs(61),
+            wall_ms: Some(i64::MAX),
+            failure: None,
+        };
+        assert!(!check.fresh());
     }
 }

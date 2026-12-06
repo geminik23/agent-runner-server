@@ -113,7 +113,8 @@ pub enum BackendError {
 }
 
 /// Describes how much of the backend's warning set was observable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WarningObservation {
     Complete,
     Partial,
@@ -121,14 +122,16 @@ pub enum WarningObservation {
 }
 
 /// Separates execution completion from process or resource cleanup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CleanupState {
     Settled,
     Uncertain,
 }
 
 /// Describes backend-level reuse evidence; callers must still enforce access and reservations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionDisposition {
     NotApplicable,
     Reusable,
@@ -144,7 +147,8 @@ pub enum ExecutionOutcome {
 }
 
 /// Reports whether a backend can prove that no target execution began.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DispatchStatus {
     ProvenUnstarted,
     StartedOrUnknown,
@@ -219,12 +223,28 @@ pub trait ExecutionBackend: Send + Sync {
         None
     }
 
+    /// A dedicated native-output profile requires the caller to select this exact schema.
+    fn native_result_schema(&self) -> Option<&serde_json::Value> {
+        None
+    }
+
     /// Checks compatibility before launch intent without receiving the request prompt.
     fn preflight<'a>(
         &'a self,
         _cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Override to report optional measurements without changing the result or event contract.
+    fn execute_observed<'a>(
+        &'a self,
+        request: ExecutionRequest,
+        events: EventSink,
+        cancellation: CancellationToken,
+        _observations: crate::observations::Observations,
+    ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
+        self.execute(request, events, cancellation)
     }
 
     fn execute<'a>(

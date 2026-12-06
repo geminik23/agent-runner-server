@@ -269,6 +269,15 @@ fn backend(wait: bool) -> Arc<WorkspaceBackend> {
 
 #[tokio::test]
 async fn distinct_new_sessions_in_distinct_workspaces_execute_concurrently() {
+    check_independent_runs(false).await;
+}
+
+#[tokio::test]
+async fn cancelling_one_parallel_run_does_not_stop_the_other_workspace() {
+    check_independent_runs(true).await;
+}
+
+async fn check_independent_runs(cancel_first: bool) {
     let temp = tempdir().unwrap();
     prepare_directories(temp.path());
     let access = access();
@@ -297,8 +306,14 @@ async fn distinct_new_sessions_in_distinct_workspaces_execute_concurrently() {
     let captured = backend.captured.lock().unwrap().clone();
     assert!(captured.contains(&temp.path().join("a").canonicalize().unwrap()));
     assert!(captured.contains(&temp.path().join("b").canonicalize().unwrap()));
+    if cancel_first {
+        service.cancel(&client, &a.run_id).await.unwrap();
+        assert_eq!(terminal(&service, &client, &a.run_id).await, "cancelled");
+    }
     backend.release.notify_waiters();
-    assert_eq!(terminal(&service, &client, &a.run_id).await, "succeeded");
+    if !cancel_first {
+        assert_eq!(terminal(&service, &client, &a.run_id).await, "succeeded");
+    }
     assert_eq!(terminal(&service, &client, &b.run_id).await, "succeeded");
     service.shutdown().await.unwrap();
 }
@@ -738,21 +753,8 @@ async fn ownership_directory_remains_bound_to_its_first_database() {
     let service = service(temp.path(), backend(false), access.clone()).await;
     service.shutdown().await.unwrap();
     let other_path = temp.path().join("another.sqlite");
-    let connection = rusqlite::Connection::open(&other_path).unwrap();
-    for migration in [
-        include_str!("../migrations/0001_initial.sql"),
-        include_str!("../migrations/0002_run_service.sql"),
-        include_str!("../migrations/0003_skill_registry.sql"),
-        include_str!("../migrations/0004_completion_delivery.sql"),
-        include_str!("../migrations/0005_run_retention.sql"),
-    ] {
-        connection.execute_batch(migration).unwrap();
-    }
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 5).unwrap();
-    drop(connection);
+    drop(SqliteStore::open(&other_path).unwrap());
+    let before = std::fs::read(&other_path).unwrap();
     let result = RunService::open_with_workspaces(
         &other_path,
         access,
@@ -772,11 +774,53 @@ async fn ownership_directory_remains_bound_to_its_first_database() {
         result,
         Err(agent_runner_server::application::ServiceError::InvalidConfiguration)
     ));
-    let connection = rusqlite::Connection::open(&other_path).unwrap();
-    let version: i64 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(std::fs::read(&other_path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn incompatible_databases_are_rejected_before_ownership_or_recovery() {
+    for previous in [true, false] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        prepare_directories(root);
+        let database = root.join("runs.sqlite");
+        drop(SqliteStore::open(&database).unwrap());
+        let db = rusqlite::Connection::open(&database).unwrap();
+        if previous {
+            db.pragma_update(None, "application_id", 0x41525353_i64)
+                .unwrap();
+        } else {
+            db.execute_batch("DROP TRIGGER attempt_prompt_snapshots_immutable")
+                .unwrap();
+        }
+        drop(db);
+        let before = std::fs::read(&database).unwrap();
+        let backends = profiles(backend(false));
+        assert!(matches!(
+            Maintenance::open(&database, &backends, Some(config(root))),
+            Err(ServiceError::Storage(
+                agent_runner_server::storage::StorageError::InvalidDatabase
+            ))
+        ));
+        let result = RunService::open_with_workspaces(
+            &database,
+            access(),
+            backends,
+            limits(),
+            None,
+            None,
+            Some(config(root)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ServiceError::Storage(
+                agent_runner_server::storage::StorageError::InvalidDatabase
+            ))
+        ));
+        assert_eq!(std::fs::read_dir(root.join("owner")).unwrap().count(), 0);
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+    }
 }
 
 #[tokio::test]
@@ -1073,6 +1117,95 @@ fn native_state_backend(root: &Path, wait: bool) -> Arc<WorkspaceBackend> {
         state_directory: Some(state),
         state_owner_root: Some(root.to_path_buf()),
     })
+}
+
+#[tokio::test]
+async fn native_identity_drift_cannot_install_replacement_anchors() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    prepare_directories(root);
+    let state = root.join("native_state");
+    let running = service(root, native_state_backend(root, false), access()).await;
+    running.shutdown().await.unwrap();
+    let anchors = root.join(".agent-runner-server-realms");
+    let inode_dir = || {
+        let m = fs::metadata(&state).unwrap();
+        anchors.join(format!("i{:x}-{:x}", m.dev(), m.ino()))
+    };
+    let original = inode_dir();
+    let path_owner = anchors.join("r6e61746976655f7374617465/owner.json");
+    let bytes = fs::read(&path_owner).unwrap();
+    let db = root.join("runs.sqlite");
+    let baseline = fs::read(&db).unwrap();
+
+    // Keep the same inode number but simulate a path anchor from an earlier mount.
+    let mut stale: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    stale["state_device"] = json!(fs::metadata(&state).unwrap().dev() ^ 1);
+    let stale = serde_json::to_vec(&stale).unwrap();
+    fs::write(&path_owner, &stale).unwrap();
+    fs::rename(&original, root.join("saved-inode")).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!original.exists());
+    assert_eq!(fs::read(&path_owner).unwrap(), stale);
+    fs::write(&path_owner, &bytes).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!original.exists());
+    fs::rename(root.join("saved-inode"), &original).unwrap();
+
+    fs::rename(&state, root.join("saved-state")).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!inode_dir().exists());
+    fs::remove_dir(&state).unwrap();
+    fs::rename(root.join("saved-state"), &state).unwrap();
+    assert_eq!(fs::read(&db).unwrap(), baseline);
+    assert_eq!(fs::read(path_owner).unwrap(), bytes);
+    drop(maintenance(root, native_state_backend(root, false)).unwrap());
+}
+
+#[tokio::test]
+async fn independent_development_store_preserves_original_replay_and_identity() {
+    use std::fs;
+    let old = tempdir().unwrap();
+    let new = tempdir().unwrap();
+    let root = old.path();
+    prepare_directories(root);
+    prepare_directories(new.path());
+    let access = access();
+    let client = access.authenticate("client", &[7; 32]).unwrap();
+    let request = body("a", "preserve", json!({"mode":"new"}));
+    let original = service(root, native_state_backend(root, false), access.clone()).await;
+    let first = original.start(&client, &request).await.unwrap();
+    assert_eq!(
+        terminal(&original, &client, &first.run_id).await,
+        "succeeded"
+    );
+    original.shutdown().await.unwrap();
+    let db = root.join("runs.sqlite");
+    let saved = root.join("saved");
+    fs::rename(&db, &saved).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!db.exists());
+    fs::copy(&saved, &db).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    fs::rename(&saved, &db).unwrap();
+    let snapshot = fs::read(&db).unwrap();
+    let fresh = service(
+        new.path(),
+        native_state_backend(new.path(), false),
+        access.clone(),
+    )
+    .await;
+    let other = fresh.start(&client, &request).await.unwrap();
+    assert_ne!(first.run_id, other.run_id);
+    assert_eq!(terminal(&fresh, &client, &other.run_id).await, "succeeded");
+    fresh.shutdown().await.unwrap();
+    assert_eq!(fs::read(&db).unwrap(), snapshot);
+    let restored = service(root, native_state_backend(root, false), access).await;
+    let replay = restored.start(&client, &request).await.unwrap();
+    assert_eq!(first.run_id, replay.run_id);
+    assert!(replay.replay);
+    restored.shutdown().await.unwrap();
 }
 
 #[tokio::test]

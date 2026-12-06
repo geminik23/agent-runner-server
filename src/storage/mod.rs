@@ -1,9 +1,13 @@
 //! SQLite persistence for execution snapshots and completion intents.
 
+pub(crate) mod capacity;
 mod completion;
 pub(crate) mod dispatch;
+pub(crate) mod evidence;
 pub(crate) mod hooks;
 pub(crate) mod inbox;
+pub(crate) mod inputs;
+mod observations;
 mod quarantine;
 mod queries;
 mod retention;

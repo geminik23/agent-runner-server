@@ -5,6 +5,7 @@ pub mod application;
 pub mod core;
 pub mod delivery;
 pub mod maintenance;
+pub mod observations;
 pub mod process;
 pub mod runtimes;
 pub mod server;

@@ -23,9 +23,13 @@ impl SqliteStore {
         if let Some(existing) =
             load_run_by_key(&transaction, namespace, &admission.idempotency_key)?
         {
-            if existing.normalized_request != admission.normalized_request {
-                return Err(StorageError::IdempotencyConflict);
-            }
+            super::inputs::compare(
+                &transaction,
+                self.input_policy.as_ref(),
+                namespace,
+                &existing,
+                &admission.normalized_request,
+            )?;
             transaction.commit()?;
             return Ok(AdmissionOutcome::Existing(existing));
         }

@@ -49,7 +49,29 @@ fn open(database: &Path) -> Result<Connection, String> {
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|error| format!("busy timeout: {error}"))?;
+    agent_runner_server::storage::SqliteStore::verify_schema(&connection)
+        .map_err(|error| format!("incompatible live database: {error}"))?;
     Ok(connection)
+}
+
+#[cfg(test)]
+#[test]
+fn health_rejects_an_old_owner_database_without_rewriting_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runs.sqlite");
+    drop(agent_runner_server::storage::SqliteStore::open(&path).unwrap());
+    assert!(health(&path).unwrap().is_safe());
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "application_id", 0x41525353_i64)
+        .unwrap();
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        health(&path)
+            .unwrap_err()
+            .contains("incompatible live database")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
 fn query_error(error: rusqlite::Error) -> String {

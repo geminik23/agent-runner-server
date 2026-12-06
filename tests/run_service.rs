@@ -295,6 +295,15 @@ async fn cancellation_preserves_observed_warning_without_publishing_late_output(
     assert_eq!(result["details"]["warnings"][0]["code"], "dummy_warning");
     assert_eq!(result["details"]["warning_observation"], "complete");
     assert!(result["details"].get("outcome").is_none());
+    let view = service
+        .handle()
+        .get_evidence(&client, &run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view["evidence"]["warning_count"], 1);
+    assert_eq!(view["evidence"]["error"]["code"], "cancelled");
+    assert_eq!(view["evidence"]["output_omitted"], true);
     service.shutdown().await.unwrap();
 }
 
@@ -333,7 +342,11 @@ async fn selected_validation_rejects_ambiguous_and_over_budget_backend_output() 
             "invalid_or_unsupported_json",
         ),
         (
-            format!("\"{}\"", "x".repeat(256 * 1024)),
+            format!("\"{}\"", "x".repeat(256 * 1024 - 2)),
+            "schema_mismatch",
+        ),
+        (
+            format!("\"{}\"", "x".repeat(256 * 1024 - 1)),
             "validation_limit_exceeded",
         ),
     ] {
@@ -367,9 +380,21 @@ async fn selected_validation_rejects_ambiguous_and_over_budget_backend_output() 
             .unwrap();
         let result: Value = serde_json::from_slice(&result.payload).unwrap();
         assert_eq!(result["details"]["validation"]["reason"], reason);
+        let view = service
+            .handle()
+            .get_evidence(&client, &receipt.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view["evidence"]["validation_passed"], false);
+        assert_eq!(view["evidence"]["error"]["code"], reason);
+        assert_eq!(
+            view["evidence"]["output_omitted"],
+            reason == "validation_limit_exceeded"
+        );
         if reason == "validation_limit_exceeded" {
             assert_eq!(result["details"]["output_omitted"], true);
-        } else {
+        } else if reason == "invalid_or_unsupported_json" {
             assert_eq!(
                 result["details"]["outcome"]["output"],
                 r#"{"value":1,"value":2}"#
@@ -380,20 +405,11 @@ async fn selected_validation_rejects_ambiguous_and_over_budget_backend_output() 
 }
 
 #[tokio::test]
-async fn legacy_v2_database_replays_the_original_normalized_request() {
+async fn reopened_database_replays_the_original_normalized_request() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("legacy.sqlite");
+    drop(agent_runner_server::storage::SqliteStore::open(&path).unwrap());
     let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0001_initial.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("../migrations/0002_run_service.sql"))
-        .unwrap();
-    connection
-        .pragma_update(None, "application_id", 0x41525353_i64)
-        .unwrap();
-    connection.pragma_update(None, "user_version", 2).unwrap();
     connection.execute_batch("INSERT INTO namespaces (owner_id, client_id) VALUES ('owner', 'client'); INSERT INTO sessions (owner_id, client_id, session_id, runtime, state_realm, native_id, cleanup, disposition) VALUES ('owner', 'client', 'legacy_session', 'dummy', 'dummy', 'legacy_native', 'settled', 'reusable'); INSERT INTO service_sessions (owner_id, client_id, session_id, profile_id, profile_revision, workspace_id) VALUES ('owner', 'client', 'legacy_session', 'profile', 'profile_v1', 'workspace');").unwrap();
     let normalized = br#"{"profile_id":"profile","workspace_id":"workspace","session":{"mode":"new"},"input":{"request":"literal"},"idempotency_key":"legacy-key"}"#;
     let manifest = serde_json::to_vec(&json!({"version":1,"profile_revision":"profile_v1","prompt":"literal","runtime":"dummy","synthetic":true,"scenario":"success","state_realm":"dummy","resume":false})).unwrap();
@@ -964,6 +980,22 @@ async fn queued_deadline_expires_while_execution_slot_is_occupied() {
             .state,
         "running"
     );
+    let view = service
+        .handle()
+        .get_metadata(&client, &second.run_id, 16384)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view["timing"]["queue_ms"].is_null());
+    assert!(view["timing"]["total_ms"].is_u64());
+    let facts = service
+        .handle()
+        .get_evidence(&client, &second.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts["evidence"]["dispatch"], "proven_unstarted");
+    assert_eq!(facts["evidence"]["phase"], "queue");
     backend.release.notify_one();
     assert_eq!(
         wait_terminal(&service, &client, &first.run_id).await,

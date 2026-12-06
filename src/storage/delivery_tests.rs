@@ -87,6 +87,7 @@ fn fixture_in_with_retention(
         independent_new_sessions: false,
         resume_session_id: None,
         resume_native_id: None,
+        admitted_ms: 0,
         deadline_ms: 10000,
         retention_ms,
         max_outstanding: 8,
@@ -111,6 +112,7 @@ fn fixture_in_with_retention(
         .service_finish(
             &job,
             &Candidate {
+                facts: Default::default(),
                 state: TerminalState::Succeeded,
                 details: json!({}),
                 cleanup: CleanupState::Settled,

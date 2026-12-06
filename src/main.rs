@@ -3,13 +3,17 @@ use std::{ffi::OsString, process::ExitCode};
 use agent_runner_server::{
     application::ServiceError,
     maintenance::{Maintenance, Release},
-    server::{ServerError, config::PreparedServer},
+    server::{
+        ServerError,
+        config::{PreparedServer, doctor},
+    },
     storage::{Namespace, QuarantineKind, QuarantinedRun},
 };
 use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "usage:
   agent-runner-server --config <path>
+  agent-runner-server --config <path> doctor [--profile <id>] [--json] [--probe] [--storage]
   agent-runner-server --config <path> quarantine list
   agent-runner-server --config <path> quarantine release <run_id> --confirm-no-cli-process [--owner <id> --client <id>]
 
@@ -23,7 +27,7 @@ fn main() -> ExitCode {
     }
     let path = args[1].clone();
     let rest = &args[2..];
-    if rest.is_empty() {
+    if rest.is_empty() || rest[0] == "doctor" {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -34,6 +38,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if !rest.is_empty() {
+            return runtime.block_on(run_doctor(path, &rest[1..]));
+        }
         return match runtime.block_on(serve(path)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -53,6 +60,47 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+async fn run_doctor(path: OsString, args: &[OsString]) -> ExitCode {
+    let mut profile = None;
+    let mut json = false;
+    let mut probe = false;
+    let mut storage = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--json") if !json => json = true,
+            Some("--probe") if !probe => probe = true,
+            Some("--storage") if !storage => storage = true,
+            Some("--profile") if profile.is_none() => {
+                profile = args
+                    .next()
+                    .and_then(|id| id.to_str())
+                    .filter(|id| !id.is_empty() && !id.starts_with("--"));
+                if profile.is_none() {
+                    eprintln!("{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let report =
+        doctor::inspect_with_storage(std::path::Path::new(&path), profile, probe, storage).await;
+    if json {
+        println!("{}", serde_json::json!(report));
+    } else {
+        println!("{report}");
+    }
+    if report.passed() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

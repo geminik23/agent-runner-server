@@ -31,6 +31,9 @@ pub(crate) struct StartBody {
         skip_serializing_if = "Option::is_none"
     )]
     pub result_schema: Option<serde_json::Value>,
+    // Omitted and false must preserve the normalized bytes of existing requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_output: bool,
 }
 
 fn deserialize_result_schema<'de, D: serde::Deserializer<'de>>(

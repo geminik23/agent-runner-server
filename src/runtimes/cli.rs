@@ -201,6 +201,7 @@ pub struct CliBackend {
     new_args: Vec<OsString>,
     resume_args: Vec<OsString>,
     version_args: Vec<OsString>,
+    native_result_schema: Option<Value>,
     /// `None` only when the validated profile set `accept_any`.
     expected_version: Option<String>,
     forbidden_workspace_entries: Vec<OsString>,
@@ -340,6 +341,7 @@ impl CliBackend {
             program,
             program_identity: Some(program_identity),
             helper_program: Some(helper_program),
+            native_result_schema: None,
             helper_identity: Some(helper_identity),
             state_realm,
             state_directory: Some(state_directory),
@@ -371,6 +373,38 @@ impl CliBackend {
                 pipe_grace: Duration::from_millis(settings.pipe_grace_ms),
             },
         })
+    }
+
+    /// Only an operator-provided schema can become a process argument. Never forward request JSON.
+    pub(crate) fn enable_native_schema(&mut self, schema: Value) -> Result<(), &'static str> {
+        let compatible = |args: &[OsString]| {
+            args.iter().any(|a| a == "-p" || a == "--print")
+                && args
+                    .windows(2)
+                    .any(|a| a[0] == "--output-format" && a[1] == "json")
+                && !args
+                    .iter()
+                    .any(|a| a == "--" || a.to_string_lossy().starts_with("--json-schema"))
+        };
+        if self.kind != CliKind::Claude
+            || self.expected_version.is_none()
+            || !compatible(&self.new_args)
+            || !compatible(&self.resume_args)
+            || schema.get("type").and_then(Value::as_str) != Some("object")
+            || !crate::validation::valid_schema(&schema)
+        {
+            return Err("unsupported native result schema");
+        }
+        let encoded = OsString::from(schema.to_string());
+        if encoded.len() > self.limits.max_spec_bytes {
+            return Err("native schema too large");
+        }
+        for args in [&mut self.new_args, &mut self.resume_args] {
+            args.extend([OsString::from("--json-schema"), encoded.clone()]);
+        }
+        self.limits.max_args += 2;
+        self.native_result_schema = Some(schema);
+        Ok(())
     }
 
     /// Returns the minimum time needed for bounded process cleanup.
@@ -497,20 +531,34 @@ impl CliBackend {
         }
     }
 
-    /// Checks the pinned state, programs and version before any launch.
-    /// Returns the observed version only when the profile accepts any version.
-    async fn probe(&self, cancellation: CancellationToken) -> Result<Option<String>, BackendError> {
+    pub(crate) fn unpinned(&self) -> bool {
+        self.expected_version.is_none()
+    }
+
+    pub(crate) fn workspace_allowed(&self, path: &std::path::Path) -> bool {
+        no_forbidden_workspace_entries(
+            path,
+            self.state_directory.as_ref().map(|s| s.path.as_path()),
+            &self.forbidden_workspace_entries,
+        )
+    }
+
+    /// Always return the actual trimmed output, even when it matched a pin.
+    pub(crate) async fn probe(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<String, &'static str> {
         if let Some(state) = self.state_directory.clone() {
             let unchanged = tokio::select! {
                 _ = cancellation.cancelled() => false,
                 result = tokio::task::spawn_blocking(move || state.unchanged()) => result.unwrap_or(false),
             };
             if !unchanged {
-                return Err(BackendError::InvalidRequest);
+                return Err("state_directory_changed");
             }
         }
         if !self.program_unchanged(cancellation.clone()).await {
-            return Err(BackendError::InvalidRequest);
+            return Err("executable_changed");
         }
         if let Some(helper) = &self.helper_program {
             let mut spec = self.spec(Vec::new(), None, vec![], self.limits);
@@ -518,17 +566,23 @@ impl CliBackend {
             spec.args = vec!["--version".into()];
             let report = ProcessSupervisor::run(spec, cancellation.clone())
                 .await
-                .map_err(|_| BackendError::InvalidRequest)?;
+                .map_err(|_| "helper_probe_failed")?;
+            if report.reason == StopReason::Deadline {
+                return Err("helper_probe_timeout");
+            }
             if report.reason != StopReason::Exited
                 || !report.direct_io_settled()
                 || report.input != InputCompletion::Complete
                 || !report.exit.is_some_and(|exit| exit.code == Some(0))
-                || std::str::from_utf8(&report.stdout.bytes)
-                    .ok()
-                    .map(str::trim)
-                    != Some(HELPER_VERSION)
             {
-                return Err(BackendError::InvalidRequest);
+                return Err("helper_probe_failed");
+            }
+            if std::str::from_utf8(&report.stdout.bytes)
+                .ok()
+                .map(str::trim)
+                != Some(HELPER_VERSION)
+            {
+                return Err("helper_version_mismatch");
             }
         }
         let report = ProcessSupervisor::run(
@@ -536,7 +590,7 @@ impl CliBackend {
             cancellation.clone(),
         )
         .await
-        .map_err(|_| BackendError::InvalidRequest)?;
+        .map_err(|_| "cli_probe_failed")?;
         let observed = std::str::from_utf8(&report.stdout.bytes)
             .ok()
             .map(str::trim)
@@ -551,18 +605,23 @@ impl CliBackend {
             }
             (_, None) => false,
         };
-        if !self.program_unchanged(cancellation).await
-            || report.reason != StopReason::Exited
+        if !self.program_unchanged(cancellation).await {
+            return Err("executable_changed");
+        }
+        if report.reason == StopReason::Deadline {
+            return Err("cli_probe_timeout");
+        }
+        if report.reason != StopReason::Exited
             || !report.direct_io_settled()
             || report.input != InputCompletion::Complete
             || !report.exit.is_some_and(|exit| exit.code == Some(0))
-            || !accepted
         {
-            return Err(BackendError::InvalidRequest);
+            return Err("cli_probe_failed");
         }
-        Ok(observed
-            .filter(|_| self.expected_version.is_none())
-            .map(str::to_owned))
+        observed
+            .filter(|_| accepted)
+            .map(str::to_owned)
+            .ok_or("cli_version_mismatch")
     }
 
     /// Decides whether a native session exists before launch through the transcript store or the probe command.
@@ -653,6 +712,7 @@ impl CliBackend {
         request: ExecutionRequest,
         events: EventSink,
         cancellation: CancellationToken,
+        observations: crate::observations::Observations,
     ) -> ExecutionResult {
         let fail = |code: &str, cleanup, disposition, session| {
             self.result(
@@ -710,8 +770,12 @@ impl CliBackend {
                 None,
             );
         }
-        let unpinned_version = match self.probe(cancellation.clone()).await {
-            Ok(observed) => observed,
+        observations.usage(crate::observations::Usage::unavailable());
+        let observed_version = match self.probe(cancellation.clone()).await {
+            Ok(observed) => {
+                observations.cli(&observed, !self.unpinned());
+                observed
+            }
             Err(_) if cancellation.is_cancelled() => {
                 return self.result(
                     &request,
@@ -731,6 +795,13 @@ impl CliBackend {
                 );
             }
         };
+        let reviewed_mode = self.version_args == ["--version"]
+            && super::usage::reviewed_mode(
+                self.kind,
+                &args,
+                matches!(request.session, SessionRequest::Resume(_)),
+                self.native_result_schema.is_some(),
+            );
         let directory_path = directory.path.clone();
         let workspace = directory.clone();
         let opened = tokio::select! {
@@ -939,6 +1010,7 @@ impl CliBackend {
             terminal_seen: false,
         }));
         let observer: Option<ProcessObserver> = {
+            let observations = observations.clone();
             let stream = Arc::clone(&stream);
             let events = Arc::clone(&events);
             let metadata = metadata.clone();
@@ -962,12 +1034,14 @@ impl CliBackend {
                             && !state.child_started
                         {
                             state.child_started = true;
+                            observations.started();
                             Some("cli_child_started")
                         } else if line == b"\x1eagent-runner:child-exited\n"
                             && state.child_started
                             && !state.child_exited
                         {
                             state.child_exited = true;
+                            observations.exited();
                             Some("cli_child_exited")
                         } else if line == b"\x1eagent-runner:descendants-reaped\n"
                             && state.child_exited
@@ -1087,11 +1161,30 @@ impl CliBackend {
                 );
             }
         };
+        if reaped
+            && report.direct_io_settled()
+            && report.exit.is_some_and(|exit| exit.signal.is_none())
+        {
+            observations.settled();
+        }
+        if let Some(session) = session.as_ref()
+            && reviewed_mode
+            && self.kind.valid_native_id(&session.native_id)
+        {
+            observations.usage(super::usage::collect(
+                self.kind,
+                &observed_version,
+                &report.stdout.bytes,
+                &session.native_id,
+            ));
+        }
         let with_version = |mut warnings: Vec<ExecutionWarning>| {
-            if let Some(version) = &unpinned_version {
+            if self.unpinned() {
                 warnings.push(ExecutionWarning {
                     code: "cli_version_unpinned".into(),
-                    message: format!("The profile accepts any CLI version; observed `{version}`"),
+                    message: format!(
+                        "The profile accepts any CLI version; observed `{observed_version}`"
+                    ),
                 });
             }
             warnings
@@ -1140,7 +1233,9 @@ impl CliBackend {
         }
         let decoded = match self.kind {
             CliKind::Codex => decode_codex(&report.stdout.bytes),
-            CliKind::Claude => decode_claude(&report.stdout.bytes),
+            CliKind::Claude => {
+                decode_claude(&report.stdout.bytes, self.native_result_schema.is_some())
+            }
             CliKind::OpenCode => decode_opencode(&report.stdout.bytes),
         };
         let decoded = match decoded {
@@ -1204,6 +1299,9 @@ impl ExecutionBackend for CliBackend {
     fn requires_workspace(&self) -> bool {
         true
     }
+    fn native_result_schema(&self) -> Option<&Value> {
+        self.native_result_schema.as_ref()
+    }
     fn minimum_events(&self) -> usize {
         6
     }
@@ -1214,7 +1312,23 @@ impl ExecutionBackend for CliBackend {
         &'a self,
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + 'a>> {
-        Box::pin(async move { self.probe(cancellation).await.map(|_| ()) })
+        Box::pin(async move {
+            self.probe(cancellation).await.map(|_| ()).map_err(|code| {
+                BackendError::ExecutionFailed {
+                    code: code.into(),
+                    message: "CLI preflight failed".into(),
+                }
+            })
+        })
+    }
+    fn execute_observed<'a>(
+        &'a self,
+        request: ExecutionRequest,
+        events: EventSink,
+        cancellation: CancellationToken,
+        observations: crate::observations::Observations,
+    ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
+        Box::pin(self.run(request, events, cancellation, observations))
     }
     fn execute<'a>(
         &'a self,
@@ -1222,7 +1336,7 @@ impl ExecutionBackend for CliBackend {
         events: EventSink,
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ExecutionResult> + Send + 'a>> {
-        Box::pin(self.run(request, events, cancellation))
+        Box::pin(self.run(request, events, cancellation, Default::default()))
     }
 }
 
@@ -1749,7 +1863,7 @@ fn decode_codex(bytes: &[u8]) -> Result<Decoded, &'static str> {
     })
 }
 
-fn decode_claude(bytes: &[u8]) -> Result<Decoded, &'static str> {
+fn decode_claude(bytes: &[u8], native: bool) -> Result<Decoded, &'static str> {
     let value = crate::validation::parse_unique_json(bytes).map_err(|_| "invalid_cli_output")?;
     if value.get("type").and_then(Value::as_str) != Some("result")
         || value.get("subtype").and_then(Value::as_str) != Some("success")
@@ -1763,11 +1877,19 @@ fn decode_claude(bytes: &[u8]) -> Result<Decoded, &'static str> {
         .filter(|id| valid_uuid(id))
         .ok_or("incomplete_result")?
         .to_owned();
-    let output = value
-        .get("result")
-        .and_then(Value::as_str)
-        .ok_or("incomplete_result")?
-        .to_owned();
+    let output = if native {
+        value
+            .get("structured_output")
+            .filter(|v| v.is_object())
+            .ok_or("incomplete_result")?
+            .to_string()
+    } else {
+        value
+            .get("result")
+            .and_then(Value::as_str)
+            .ok_or("incomplete_result")?
+            .to_owned()
+    };
     let warnings = if value
         .get("permission_denials")
         .and_then(Value::as_array)
@@ -1902,6 +2024,7 @@ mod tests {
             program,
             program_identity: None,
             helper_program: None,
+            native_result_schema: None,
             helper_identity: None,
             state_realm: format!("{}:fixture", kind.runtime()),
             state_directory: None,
@@ -2030,8 +2153,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_matrix_rejects_empty_output_and_does_not_retry_denied_processes() {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
+            for response in [
+                "exit 0",
+                "echo 'authentication required' >&2; exit 1",
+                "printf 'not-json'",
+                "exec /bin/sleep 3",
+            ] {
+                let (temp, mut backend) = fixture(kind, true);
+                let script = std::fs::read_to_string(&backend.program).unwrap();
+                let (preamble, _) = script.split_once("cat <<RESULT").unwrap();
+                std::fs::write(
+                    &backend.program,
+                    format!(
+                        "{preamble}printf x >> '{}/calls'\n{response}\n",
+                        temp.path().display()
+                    ),
+                )
+                .unwrap();
+                backend.limits.timeout = Duration::from_millis(500);
+                let result = backend
+                    .execute(
+                        request(temp.path().into()),
+                        Arc::new(|_| Ok(())),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(
+                    matches!(result.outcome, ExecutionOutcome::Failed(_)),
+                    "{kind:?}: {response}"
+                );
+                assert_eq!(result.dispatch, DispatchStatus::StartedOrUnknown);
+                assert_eq!(result.session_disposition, SessionDisposition::Uncertain);
+                assert_eq!(std::fs::read(temp.path().join("calls")).unwrap(), b"x");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn oversized_prompt_is_proven_unstarted_for_new_and_resume() {
-        for kind in [CliKind::Codex, CliKind::Claude] {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
             let (temp, mut backend) = fixture(kind, true);
             backend.limits.max_stdin_bytes = 5;
             let sink: EventSink = Arc::new(|_| Ok(()));
@@ -2090,7 +2252,7 @@ mod tests {
 
     #[tokio::test]
     async fn unverified_version_never_receives_the_prompt() {
-        for kind in [CliKind::Codex, CliKind::Claude] {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
             let (temp, backend) = fixture(kind, false);
             let sink: EventSink = Arc::new(|_| Ok(()));
             let result = backend
@@ -2107,7 +2269,7 @@ mod tests {
 
     #[tokio::test]
     async fn accept_any_runs_another_version_and_reports_it_as_a_warning() {
-        for kind in [CliKind::Codex, CliKind::Claude] {
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
             let (temp, mut backend) = fixture(kind, false);
             backend.expected_version = None;
             let sink: EventSink = Arc::new(|_| Ok(()));
@@ -2152,6 +2314,28 @@ mod tests {
                 .iter()
                 .any(|warning| warning.code == "cli_version_unpinned")
         );
+    }
+
+    #[test]
+    fn reviewed_usage_modes_match_each_example_and_reject_ambiguous_flags() {
+        use crate::runtimes::usage::reviewed_mode;
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
+            let settings = example(kind);
+            for (resume, template) in [(false, settings.new_args), (true, settings.resume_args)] {
+                let mut args: Vec<OsString> = template.into_iter().map(Into::into).collect();
+                assert!(reviewed_mode(kind, &args, resume, false));
+                args.extend(["--model".into(), "test".into()]);
+                assert!(reviewed_mode(kind, &args, resume, false));
+                args.extend(["--output-format".into(), "text".into()]);
+                assert!(!reviewed_mode(kind, &args, resume, false));
+            }
+        }
+        assert!(!reviewed_mode(
+            CliKind::Codex,
+            &["--prompt".into(), "--json".into()],
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -2225,14 +2409,26 @@ mod tests {
             std::fs::write(temp.path().join("sleep"), "5").unwrap();
             let sink: EventSink = Arc::new(|_| Ok(()));
             let cancellation = CancellationToken::new();
-            let cancel = cancellation.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                cancel.cancel();
-            });
-            let result = backend
-                .execute(request(temp.path().to_path_buf()), sink, cancellation)
-                .await;
+            // Cancel the running fixture, not its version probes or a queued spawn under load.
+            let ready = temp.path().join("cwd");
+            let cancel_running = async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                cancellation.cancel();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    backend.execute(
+                        request(temp.path().to_path_buf()),
+                        sink,
+                        cancellation.clone()
+                    ),
+                    cancel_running
+                )
+            })
+            .await
+            .expect("CLI fixture failed to start or settle");
             assert!(
                 matches!(result.outcome, ExecutionOutcome::Cancelled),
                 "{:?}",
@@ -2584,6 +2780,14 @@ mod tests {
             Some(&global),
             &entries
         ));
+        // An isolated CODEX_HOME does not exempt a different ancestor's personal configuration.
+        let isolated = temp.path().join("isolated").join(".codex");
+        std::fs::create_dir_all(&isolated).unwrap();
+        assert!(!no_forbidden_workspace_entries(
+            &work,
+            Some(&isolated),
+            &entries
+        ));
         std::fs::create_dir(work.join(".codex")).unwrap();
         assert!(!no_forbidden_workspace_entries(
             &work,
@@ -2644,6 +2848,102 @@ mod tests {
         ));
     }
 
+    /// Uses an empty directory and a new native session, never a retained daemon database.
+    #[tokio::test]
+    #[ignore = "sends two Claude provider requests and creates native session history"]
+    async fn live_claude_native_output_and_resume() {
+        let mut settings = example(CliKind::Claude);
+        settings.program = std::env::var_os("AGENT_RUNNER_LIVE_CLAUDE")
+            .expect("explicit Claude binary")
+            .into();
+        settings.helper_program = std::env::var_os("AGENT_RUNNER_LIVE_HELPER")
+            .expect("explicit helper binary")
+            .into();
+        settings.version.expected_stdout = Some(
+            std::env::var("AGENT_RUNNER_LIVE_CLAUDE_VERSION").expect("exact Claude version output"),
+        );
+        let mut backend = CliBackend::new(settings).expect("trusted Claude profile");
+        let schema = serde_json::json!({"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false});
+        backend.enable_native_schema(schema.clone()).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut run = request(work.path().into());
+        let label = fresh_native_id(CliKind::Claude).unwrap();
+        let mut first = None;
+        for (turn, prompt) in [
+            (
+                "new",
+                format!(
+                    "Remember the synthetic label {label}. Return it exactly in the structured output field label. Do not access files or use external tools."
+                ),
+            ),
+            (
+                "resume",
+                String::from(
+                    "Return the exact synthetic label from my previous message in the structured output field label. Do not access files or use external tools.",
+                ),
+            ),
+        ] {
+            run.run_id = format!("native-{turn}");
+            run.attempt_id = format!("attempt-{turn}");
+            run.prompt = prompt;
+            let start = std::time::Instant::now();
+            let result = backend
+                .execute(run.clone(), Arc::new(|_| Ok(())), CancellationToken::new())
+                .await;
+            println!(
+                "{turn}: elapsed={:?}, cleanup={:?}, warnings={} ({:?})",
+                start.elapsed(),
+                result.cleanup,
+                result.warnings.len(),
+                result.warning_observation
+            );
+            let output = match result.outcome {
+                ExecutionOutcome::Succeeded { output } => output,
+                ExecutionOutcome::Failed(BackendError::ExecutionFailed { code, .. }) => {
+                    panic!("{turn}: {code}")
+                }
+                _ => panic!("{turn}: no completed result"),
+            };
+            assert_eq!(result.cleanup, CleanupState::Settled);
+            assert_eq!(result.session_disposition, SessionDisposition::Reusable);
+            let session = result.session.expect("native session");
+            assert!(valid_uuid(&session.native_id));
+            if let Some(previous) = &first {
+                assert!(previous == &session, "resume changed native session");
+            }
+            let value = crate::validation::parse_unique_json(output.as_bytes()).unwrap();
+            assert!(crate::validation::matches_schema(&schema, &value));
+            assert!(value["label"] == label, "{turn}: label mismatch");
+            first = Some(session.clone());
+            run.session = SessionRequest::Resume(session);
+        }
+    }
+
+    #[test]
+    fn native_schema_requires_a_pinned_claude_json_profile() {
+        let schema = serde_json::json!({"type":"object"});
+        for kind in [CliKind::Codex, CliKind::OpenCode, CliKind::Claude] {
+            let (_temp, mut backend) = fixture(kind, true);
+            if kind == CliKind::Claude {
+                backend.expected_version = None;
+            }
+            assert!(backend.enable_native_schema(schema.clone()).is_err());
+            assert!(backend.native_result_schema().is_none());
+        }
+        let (_temp, mut backend) = fixture(CliKind::Claude, true);
+        assert!(
+            backend
+                .enable_native_schema(serde_json::json!({"type":"string"}))
+                .is_err()
+        );
+        backend.enable_native_schema(schema.clone()).unwrap();
+        for args in [&backend.new_args, &backend.resume_args] {
+            assert_eq!(args[args.len() - 2], "--json-schema");
+            assert_eq!(args.last().unwrap().to_str().unwrap(), schema.to_string());
+        }
+        assert!(backend.enable_native_schema(schema).is_err());
+    }
+
     #[test]
     fn decoders_reject_missing_terminals_and_preserve_observed_warnings() {
         let incomplete = format!(
@@ -2675,15 +2975,47 @@ mod tests {
             "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"{ID}\",\"result\":\"done\",\"permission_denials\":[{{\"tool_name\":\"Write\"}}]}}"
         );
         assert_eq!(
-            decode_claude(claude.as_bytes()).unwrap().warnings[0].code,
+            decode_claude(claude.as_bytes(), false).unwrap().warnings[0].code,
             "permission_denied"
         );
         assert_eq!(
             observed_warnings(CliKind::Claude, claude.as_bytes())[0].code,
             "permission_denied"
         );
-        assert!(decode_claude(br#"{"type":"result","type":"result"}"#).is_err());
-        assert!(decode_claude(br#"{"type":"result","subtype":"error","is_error":true}"#).is_err());
+        assert!(decode_claude(br#"{"type":"result","type":"result"}"#, false).is_err());
+        assert!(
+            decode_claude(
+                br#"{"type":"result","subtype":"error","is_error":true}"#,
+                false
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            decode_claude(claude.as_bytes(), true),
+            Err("incomplete_result")
+        ));
+        let mut native: Value = serde_json::from_str(&claude).unwrap();
+        native["structured_output"] = serde_json::json!({"message":"ok"});
+        let bytes = native.to_string();
+        let decoded = decode_claude(bytes.as_bytes(), true).unwrap();
+        assert_eq!(decoded.output, r#"{"message":"ok"}"#);
+        assert_eq!(decoded.native_id, ID);
+        assert_eq!(decoded.warnings[0].code, "permission_denied");
+        assert_eq!(
+            decode_claude(bytes.as_bytes(), false).unwrap().output,
+            "done"
+        );
+        native["structured_output"] = Value::Null;
+        assert!(decode_claude(native.to_string().as_bytes(), true).is_err());
+        assert!(
+            decode_claude(
+                bytes
+                    .replace("\"message\":", "\"message\":0,\"message\":")
+                    .as_bytes(),
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]
