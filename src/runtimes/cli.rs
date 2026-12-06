@@ -2409,14 +2409,26 @@ mod tests {
             std::fs::write(temp.path().join("sleep"), "5").unwrap();
             let sink: EventSink = Arc::new(|_| Ok(()));
             let cancellation = CancellationToken::new();
-            let cancel = cancellation.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                cancel.cancel();
-            });
-            let result = backend
-                .execute(request(temp.path().to_path_buf()), sink, cancellation)
-                .await;
+            // Cancel the running fixture, not its version probes or a queued spawn under load.
+            let ready = temp.path().join("cwd");
+            let cancel_running = async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                cancellation.cancel();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    backend.execute(
+                        request(temp.path().to_path_buf()),
+                        sink,
+                        cancellation.clone()
+                    ),
+                    cancel_running
+                )
+            })
+            .await
+            .expect("CLI fixture failed to start or settle");
             assert!(
                 matches!(result.outcome, ExecutionOutcome::Cancelled),
                 "{:?}",

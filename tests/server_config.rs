@@ -964,6 +964,19 @@ async fn quarantine_commands_release_a_session_left_by_a_crashed_daemon() {
 
 #[tokio::test]
 async fn input_policy_is_opt_in_and_uses_a_dedicated_key() {
+    // Concurrent fork/exec fixtures can briefly inherit the database lock across this immediate restart.
+    const NAME: &str = "input_policy_is_opt_in_and_uses_a_dedicated_key";
+    if !std::env::args().skip(1).eq(["--exact", NAME]) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
     let temp = tempdir().unwrap();
     let root = temp.path();
     let config = root.join("config.json");
