@@ -704,6 +704,9 @@ async fn spawn_checked(
 }
 
 #[cfg(test)]
+mod ownership;
+
+#[cfg(test)]
 mod tests {
     use super::{
         CHALLENGE, CLEANUP_SLOTS, LaunchPolicy, OwnedGroup, ReapJob, START_SLOTS, child_read,
