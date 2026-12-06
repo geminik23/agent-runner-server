@@ -207,6 +207,7 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 |---|---|
 | `invalid_json:line:column` or `invalid_field:line:column` | JSON syntax, duplicate keys, or a field that does not match the configuration schema |
 | `group_flag_rejected` | The basic signal check passed but the group flag returned `EINVAL`. Check kernel support and host policy; the runner does not fall back to numeric group IDs. |
+| `helper_probe_failed` in run evidence | Run `doctor --profile <id> --probe --json` as the service user. Check `supervision` first: a rejected group flag prevents even the helper version check, regardless of CLI login or version policy. |
 | `pidfd_signal_denied` or `group_signal_denied` | Host permissions or syscall policy, not necessarily a kernel version issue |
 | `helper_version_mismatch` or `cli_version_mismatch` | Installed binaries versus the server build and the profile's pinned CLI output |
 | `cli_version_unpinned` | The probe accepted a version without establishing compatibility |
@@ -352,7 +353,7 @@ Profile lists are bounded to 128 and the response budget; check `omitted`. Diagn
 
 Linux host examples: [user service](examples/agent-runner-user.service) for an existing login, or [system service](examples/agent-runner.service) for a dedicated unprivileged account. Adapt the executable, config, HOME, PATH, state and working directories first. Provision the matching helper and login as that account, restrict credentials and SQLite to it, and run `doctor` in the same environment. Do not run two instances over one database or native state. Stop before changing credentials, CLI versions or ownership; update profile revisions and check again before restart.
 
-`KillMode=mixed` initially signals the daemon, allowing it to coordinate helper cleanup. Set `TimeoutStopSec` above the configured shutdown and cleanup budgets with margin. A forced cgroup kill can interrupt cleanup; inspect quarantine after restart. Verify both units with `systemd-analyze verify` (use `--user` for the user unit) and exercise stop, restart and forced termination on the target host before deployment. The examples are not validated deployments.
+`KillMode=mixed` initially signals the daemon, allowing it to coordinate helper cleanup. Set `TimeoutStopSec` above the configured shutdown and cleanup budgets with margin. A forced cgroup kill can interrupt cleanup; inspect quarantine after restart. Verify both units with `systemd-analyze verify` (use `--user` for the user unit) and exercise stop, restart and forced termination on the target host before deployment. The examples are not validated deployments. In isolated x86_64 VMs using a synthetic CLI and a dedicated system service, Linux 5.15.0-191-generic rejected group signaling before the CLI ran, while 6.12.107+deb13-cloud-amd64 allowed it. Both accepted dummy runs. These checks do not establish provider compatibility or support for every kernel in either series.
 
 ## Optional input retention
 
