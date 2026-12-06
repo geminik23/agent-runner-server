@@ -211,6 +211,98 @@ fn step(v: &Value, line: &[u8], u: &mut Usage) -> Measurement {
     m
 }
 
+/// Recognize the output protocol, not a version label or a flag embedded in a prompt.
+/// Unrecognized argument shapes remain executable but cannot establish usage semantics.
+pub(super) fn reviewed_mode(
+    kind: CliKind,
+    args: &[std::ffi::OsString],
+    resume: bool,
+    native: bool,
+) -> bool {
+    let Some(args) = args.iter().map(|a| a.to_str()).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let mut args = args.as_slice();
+    if native {
+        let [prefix @ .., "--json-schema", _] = args else {
+            return false;
+        };
+        if kind != CliKind::Claude {
+            return false;
+        }
+        args = prefix;
+    }
+    if let [prefix @ .., "--model", name] = args
+        && !name.starts_with('-')
+        && !name.is_empty()
+    {
+        args = prefix;
+    }
+    match kind {
+        CliKind::Codex => {
+            while let ["--no-daemon", tail @ ..]
+            | [
+                "--ask-for-approval" | "--sandbox" | "--disable",
+                _,
+                tail @ ..,
+            ] = args
+            {
+                args = tail;
+            }
+            matches!(
+                (resume, args),
+                (
+                    false,
+                    [
+                        "exec",
+                        "--ignore-user-config",
+                        "--skip-git-repo-check",
+                        "--json",
+                        "-"
+                    ]
+                ) | (
+                    true,
+                    [
+                        "exec",
+                        "resume",
+                        "--ignore-user-config",
+                        "--skip-git-repo-check",
+                        "--json",
+                        _,
+                        "-"
+                    ]
+                )
+            )
+        }
+        CliKind::Claude => {
+            let ["-p" | "--print", "--output-format", "json", tail @ ..] = args else {
+                return false;
+            };
+            args = tail;
+            while let [
+                "--safe-mode" | "--restricted" | "--strict-mcp-config",
+                tail @ ..,
+            ]
+            | [
+                "--tools" | "--permission-mode" | "--permission-prompts",
+                _,
+                tail @ ..,
+            ] = args
+            {
+                args = tail;
+            }
+            matches!(
+                (resume, args),
+                (false, ["--session-id", _]) | (true, ["--resume", _])
+            )
+        }
+        CliKind::OpenCode => matches!(
+            args,
+            ["run", "--format", "json", "--standalone", "--session", _]
+        ),
+    }
+}
+
 pub(super) fn collect(kind: CliKind, version: &str, bytes: &[u8], id: &str) -> Usage {
     let mut u = Usage::unavailable();
     match (kind, version) {
@@ -218,7 +310,8 @@ pub(super) fn collect(kind: CliKind, version: &str, bytes: &[u8], id: &str) -> U
             claude(bytes, id, &mut u);
             return u;
         }
-        (CliKind::Codex, "codex-cli 0.159.3") | (CliKind::OpenCode, "opencode v2.2.0") => {}
+        (CliKind::Codex, "codex-cli 0.159.3" | "codex-cli 0.177.3")
+        | (CliKind::OpenCode, "opencode v2.2.0") => {}
         _ => return u,
     }
     let mut steps = std::collections::BTreeMap::<(String, String), Option<Measurement>>::new();
@@ -347,6 +440,39 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn codex_177_reports_the_last_thread_total_not_a_resume_delta() {
+        let get = |id: &str, usage: Value| {
+            let data = format!(
+                "{}\n{}\n{}",
+                json!({"type":"thread.started","thread_id":"one"}),
+                json!({"type":"turn.started"}),
+                json!({"type":"turn.completed","usage":usage})
+            );
+            collect(CliKind::Codex, "codex-cli 0.177.3", data.as_bytes(), id)
+        };
+        for input in [0, 100, 160] {
+            let usage = json!({"input_tokens":input,"cached_input_tokens":input/2,"cache_write_input_tokens":input/10,"output_tokens":input/4,"reasoning_output_tokens":input/5});
+            assert_eq!(get("other", usage.clone()).status, Status::Unavailable);
+            let u = get("one", usage);
+            assert_eq!(u.status, Status::Partial);
+            assert!(u.invocation.is_none());
+            let m = &u.observations[0];
+            assert_eq!((m.scope, m.kind), (Scope::Session, Kind::Cumulative));
+            assert_eq!(m.zero_origin.is_some(), input == 0);
+            let t = m.tokens.as_ref().unwrap();
+            assert_eq!(t.input_basis.as_deref(), Some("includes_cache_read"));
+            assert_eq!(
+                (t.input, t.output, t.total),
+                (Some(input), Some(input / 4), None)
+            );
+            assert_eq!(
+                (t.cache_read, t.cache_write, t.reasoning),
+                (Some(input / 2), Some(input / 10), Some(input / 5))
+            );
+        }
+    }
+
     #[test]
     fn claude_envelope_only() {
         let data=br#"{"type":"result","session_id":"one","structured_output":{"usage":{"input_tokens":100}},"total_cost_usd":0.0300000000000000000001,"modelUsage":{"m":{"costUSD":0.01},"n":{"costUSD":0.02}}}"#;

@@ -1621,6 +1621,11 @@ pub(crate) fn open_owned_store(
     registry: Option<&WorkspaceRegistry>,
     states: &[(String, PathBuf, PathBuf)],
 ) -> Result<(SqliteStore, File, Option<WorkspaceOwnership>), ServiceError> {
+    if let Some(registry) = registry
+        && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        registry.check_new_database(states)?;
+    }
     let (guard, canonical) = lock_database(path)?;
     let readonly = SqliteStore::open_read_only(&canonical)?;
     let mut owner = if let Some(registry) = registry {

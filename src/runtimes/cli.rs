@@ -531,12 +531,23 @@ impl CliBackend {
         }
     }
 
-    /// Checks the pinned state, programs and version before any launch.
-    /// Returns the observed version only when the profile accepts any version.
+    pub(crate) fn unpinned(&self) -> bool {
+        self.expected_version.is_none()
+    }
+
+    pub(crate) fn workspace_allowed(&self, path: &std::path::Path) -> bool {
+        no_forbidden_workspace_entries(
+            path,
+            self.state_directory.as_ref().map(|s| s.path.as_path()),
+            &self.forbidden_workspace_entries,
+        )
+    }
+
+    /// Always return the actual trimmed output, even when it matched a pin.
     pub(crate) async fn probe(
         &self,
         cancellation: CancellationToken,
-    ) -> Result<Option<String>, &'static str> {
+    ) -> Result<String, &'static str> {
         if let Some(state) = self.state_directory.clone() {
             let unchanged = tokio::select! {
                 _ = cancellation.cancelled() => false,
@@ -607,12 +618,10 @@ impl CliBackend {
         {
             return Err("cli_probe_failed");
         }
-        if !accepted {
-            return Err("cli_version_mismatch");
-        }
-        Ok(observed
-            .filter(|_| self.expected_version.is_none())
-            .map(str::to_owned))
+        observed
+            .filter(|_| accepted)
+            .map(str::to_owned)
+            .ok_or("cli_version_mismatch")
     }
 
     /// Decides whether a native session exists before launch through the transcript store or the probe command.
@@ -762,12 +771,9 @@ impl CliBackend {
             );
         }
         observations.usage(crate::observations::Usage::unavailable());
-        let unpinned_version = match self.probe(cancellation.clone()).await {
+        let observed_version = match self.probe(cancellation.clone()).await {
             Ok(observed) => {
-                // A successful pinned probe compared the trimmed output byte-for-byte.
-                if let Some(version) = observed.as_ref().or(self.expected_version.as_ref()) {
-                    observations.cli(version, self.expected_version.is_some());
-                }
+                observations.cli(&observed, !self.unpinned());
                 observed
             }
             Err(_) if cancellation.is_cancelled() => {
@@ -789,6 +795,13 @@ impl CliBackend {
                 );
             }
         };
+        let reviewed_mode = self.version_args == ["--version"]
+            && super::usage::reviewed_mode(
+                self.kind,
+                &args,
+                matches!(request.session, SessionRequest::Resume(_)),
+                self.native_result_schema.is_some(),
+            );
         let directory_path = directory.path.clone();
         let workspace = directory.clone();
         let opened = tokio::select! {
@@ -1155,21 +1168,23 @@ impl CliBackend {
             observations.settled();
         }
         if let Some(session) = session.as_ref()
-            && let Some(version) = self.expected_version.as_deref()
+            && reviewed_mode
             && self.kind.valid_native_id(&session.native_id)
         {
             observations.usage(super::usage::collect(
                 self.kind,
-                version,
+                &observed_version,
                 &report.stdout.bytes,
                 &session.native_id,
             ));
         }
         let with_version = |mut warnings: Vec<ExecutionWarning>| {
-            if let Some(version) = &unpinned_version {
+            if self.unpinned() {
                 warnings.push(ExecutionWarning {
                     code: "cli_version_unpinned".into(),
-                    message: format!("The profile accepts any CLI version; observed `{version}`"),
+                    message: format!(
+                        "The profile accepts any CLI version; observed `{observed_version}`"
+                    ),
                 });
             }
             warnings
@@ -2299,6 +2314,28 @@ mod tests {
                 .iter()
                 .any(|warning| warning.code == "cli_version_unpinned")
         );
+    }
+
+    #[test]
+    fn reviewed_usage_modes_match_each_example_and_reject_ambiguous_flags() {
+        use crate::runtimes::usage::reviewed_mode;
+        for kind in [CliKind::Codex, CliKind::Claude, CliKind::OpenCode] {
+            let settings = example(kind);
+            for (resume, template) in [(false, settings.new_args), (true, settings.resume_args)] {
+                let mut args: Vec<OsString> = template.into_iter().map(Into::into).collect();
+                assert!(reviewed_mode(kind, &args, resume, false));
+                args.extend(["--model".into(), "test".into()]);
+                assert!(reviewed_mode(kind, &args, resume, false));
+                args.extend(["--output-format".into(), "text".into()]);
+                assert!(!reviewed_mode(kind, &args, resume, false));
+            }
+        }
+        assert!(!reviewed_mode(
+            CliKind::Codex,
+            &["--prompt".into(), "--json".into()],
+            false,
+            false
+        ));
     }
 
     #[test]

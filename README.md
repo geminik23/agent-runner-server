@@ -142,7 +142,7 @@ The shipped examples pin exact versions. To try the installed CLI without editin
 
 Choose either `expected_stdout` or `accept_any: true` explicitly. Omitting both is invalid. With `accept_any`, the CLI must still pass the version probe, helper, platform and executable checks. A successful run reports `cli_version_unpinned`; this is not a compatibility guarantee. Use `doctor --profile <profile_id> --probe` before submitting work.
 
-Unpinned runs do not collect usage, even for a recognized version. Use a reviewed pin for usage observations or Claude native structured output. The `live_client` example supports `--accept-any-version` for a temporary unpinned copy and `--accept-installed-version` to pin the installed version for the test instead.
+Version policy controls whether a CLI may run, not whether its usage is trustworthy. Either policy can report usage when the final `--version` probe, adapter, output mode and session match a reviewed decoder. Custom probes and unrecognized modes or versions do not establish usage, even with a pin. Claude native structured output still requires a pinned profile. The `live_client` example supports `--accept-any-version` for a temporary unpinned copy and `--accept-installed-version` to pin the installed version for the test instead.
 
 Things to know:
 
@@ -154,7 +154,7 @@ Things to know:
 
 ## Check a local configuration
 
-Run `doctor` as the daemon's OS user, with the same environment and trusted configuration. It does not bind the listener, open the run database, claim workspace ownership or create a session.
+Run `doctor` as the daemon's OS user, with the same environment and trusted configuration. It does not bind the listener, claim workspace ownership or create a session. Only `--storage` opens the run database.
 
 ```sh
 agent-runner-server --config config.json doctor
@@ -164,9 +164,19 @@ agent-runner-server --config config.json doctor --profile codex --probe
 
 The default checks validate shared settings, secret files and the selected profiles. For CLI profiles, the supervisor checks basic and process-group signaling against its own child before `exec`. It does not run the configured helper or CLI. A dummy-only selection skips that check. `--profile` limits installation checks, not shared JSON, registration or workspace validation. A passing selection does not make a different broken profile startable.
 
+Each selected CLI profile checks its existing workspaces and managed roots for forbidden entries along the ancestor chain. For example, a personal `.codex` above a workspace is not exempt when `CODEX_HOME` points elsewhere. Use a workspace outside the conflicting tree rather than deleting personal configuration. `managed_session_not_checked` means only the root could be checked. The runner rechecks the actual directory before launch.
+
 `--probe` additionally runs the trusted helper and CLI version checks under the configured process limits. Only `version.args: ["--version"]` is accepted by this diagnostic. It sends no prompt. A version match does not verify login, model access, database ownership or a future launch. A third-party executable can have its own side effects.
 
-Exit status is 0 when the requested checks pass and 1 for failure, an unknown required check or invalid arguments. `--json` returns `ok`, `os`, `architecture` and `checks`; each check has a `check` name, `status` and optional `profile` and `reason`. `skipped` and `not_applicable` are not proof of a successful check. The report omits secrets, paths and raw program output.
+For an **existing, stopped** installation, stop all writers and keep the files unchanged until this optional check finishes:
+
+```sh
+agent-runner-server --config config.json doctor --storage --json
+```
+
+`--storage` uses an immutable, read-only SQLite snapshot without locking or recovery. It checks the schema, enrolled input digest key, and configured ownership and journal records for the selected profiles. It cannot establish that writers have stopped, certify a backup or authorize reuse. Missing storage, possible SQLite sidecars and pending recovery are not a pass. Preserve the database and its associated files together; never remove a sidecar or ownership record to force a pass. Omit this option before first startup.
+
+Exit status is 0 when the requested checks pass and 1 for failure, an unknown required check or invalid arguments. `--json` returns `ok`, `os`, `architecture` and `checks`; each check has a `check` name, `status` and optional `profile`, `workspace` and `reason`. `skipped` and `not_applicable` are not proof of a successful check. The report omits secrets, paths and raw program output.
 
 | Reason | What to check |
 |---|---|
@@ -175,6 +185,10 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 | `pidfd_signal_denied` or `group_signal_denied` | Host permissions or syscall policy, not necessarily a kernel version issue |
 | `helper_version_mismatch` or `cli_version_mismatch` | Installed binaries versus the server build and the profile's pinned CLI output |
 | `cli_version_unpinned` | The probe accepted a version without establishing compatibility |
+| `unsupported_workspace_configuration` | Forbidden entries or inaccessible ancestors in the selected workspace tree |
+| `database_incompatible` / `input_policy_unverified` | Database lineage, stored schema, digest key and normalization version |
+| `owner_mismatch` / `owner_missing` | Database and native state paths, devices and inodes; preserve the original installation |
+| `database_sidecar_unverified` / `checkpoint_unverified` / `journal_pending` | A stopped, consistent snapshot cannot be established; use the matching build and recovery procedure |
 
 ## Failures, cancellation and quarantine
 
@@ -263,7 +277,7 @@ Use `runs_metadata` with `run_read` in the run's namespace. This is a separate p
 - `runtime.observed_version` comes from the successful execution-side check, not a query-time probe. It may be null for unrecognized version formats. `version_policy` distinguishes `pinned` and `accept_any` when observed.
 - `queue_ms` measures admission to claim, `preparation_ms` claim to backend handoff, and `total_ms` admission to finalization inside the terminal transaction, excluding its commit. `execution_ms` and `cleanup_ms` use helper marker receipt and settled collection, not exact OS event timestamps or model latency. Missing boundaries, including across restarts, are null, not zero. These intervals need not sum to the total.
 - `usage` is null without a recorded sample or capability decision. `unsupported` means the backend has no collector, `unavailable` means no trusted report, `partial` means incomplete or differently scoped observations, and `complete` requires verified invocation coverage. Only `usage.invocation` is attributable as a run total. Do not add it to `observations`, sum model breakdowns with overall totals, subtract session snapshots, or treat costs as bills.
-- With reviewed pins, Codex 0.159.3 reports a session snapshot (cached reads included in input), Claude Code 2.1.286/2.1.339 may report overall and per-model values with unknown scope, and OpenCode 2.2.0 may report steps (noncached input and visible output). A step subtotal is not a complete invocation. `zero_origin: unknown` indicates possible defaults. Costs preserve decimal strings with currency and basis. Unpinned and unknown versions do not inherit these interpretations.
+- In reviewed versions and modes, Codex reports a session snapshot (cached reads included in input), Claude Code may report overall and per-model values with unknown scope, and OpenCode may report steps (noncached input and visible output). A step subtotal is not a complete invocation. `zero_origin: unknown` indicates possible defaults. Costs preserve decimal strings with currency and basis. A matching version string alone does not validate a different output protocol. Earlier run records are never reinterpreted.
 - Usage is limited to 16 models, 32 observations, 1024 step identities and 8192 serialized bytes. The metadata response is capped at 16384 bytes and reduced further for the transport budget. Check `usage.omitted` before interpreting details. Missing measurements do not change the result or cause a retry.
 
 ### Selecting an output contract

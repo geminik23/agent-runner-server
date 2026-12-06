@@ -99,6 +99,49 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Only for an offline diagnostic. Immutable SQLite connections ignore hot journals and WAL.
+    pub(crate) fn diagnostic_snapshot(path: &Path) -> Result<Self, &'static str> {
+        use std::fmt::Write;
+        let path = path.canonicalize().map_err(|_| "database_unavailable")?;
+        let metadata = std::fs::metadata(&path).map_err(|_| "database_unavailable")?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err("database_unavailable");
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            if !matches!(std::fs::symlink_metadata(sidecar), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err("database_sidecar_unverified");
+            }
+        }
+        // Encode query delimiters too: a configured filename must not provide SQLite options.
+        let mut uri = String::from("file:");
+        for byte in path.to_str().ok_or("database_unavailable")?.bytes() {
+            if byte == b'/' || byte.is_ascii_alphanumeric() {
+                uri.push(byte as char);
+            } else {
+                write!(uri, "%{byte:02X}").expect("writing to string");
+            }
+        }
+        uri.push_str("?mode=ro&immutable=1");
+        let connection = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|_| "database_unavailable")?;
+        Self::verify_schema(&connection).map_err(|e| match e {
+            StorageError::InvalidDatabase | StorageError::UnsupportedSchema(_) => {
+                "database_incompatible"
+            }
+            _ => "database_unverified",
+        })?;
+        Ok(Self {
+            connection,
+            input_policy: None,
+        })
+    }
+
     /// Reject incompatible databases before owner acquisition or journal recovery.
     /// A fresh service may have only created the empty file for its exclusive lock.
     pub(crate) fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {

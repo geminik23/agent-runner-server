@@ -494,29 +494,29 @@ impl WorkspaceRegistry {
         self.entries.get(id)
     }
 
-    /// Acquires persistent database ownership for the registry and each native state realm.
-    pub(crate) fn acquire_owner(
+    /// A missing database must not be recreated over retained ownership evidence.
+    pub(crate) fn check_new_database(
         &self,
-        database: &Path,
         states: &[(String, PathBuf, PathBuf)],
-        store: &crate::storage::SqliteStore,
-    ) -> Result<WorkspaceOwnership, ServiceError> {
+    ) -> Result<(), ServiceError> {
+        self.owner_layout(None, states)?.preflight()
+    }
+
+    fn owner_layout(
+        &self,
+        database: Option<&Path>,
+        states: &[(String, PathBuf, PathBuf)],
+    ) -> Result<OwnerLayout, ServiceError> {
         if !self.ownership_directory.unchanged() {
             return Err(ServiceError::InvalidConfiguration);
         }
-        let database = DirectoryFile::inspect(database)?;
-        let (guard, fresh) = lock_owner_file(
-            &self.ownership_directory.path.join("runner-owner.json"),
-            &serde_json::to_value(&database).map_err(|_| ServiceError::Unavailable)?,
-        )?;
-        let mut guards = vec![guard];
-        let mut journals = vec![journal::Journal::open(
-            &self.ownership_directory.path.join("runner-journal.jsonl"),
-            fresh,
-            &guards[0],
-            store,
-        )?];
-        let mut realms = HashMap::new();
+        let database = database.map(DirectoryFile::inspect).transpose()?;
+        let mut layout = OwnerLayout {
+            common: self.ownership_directory.path.join("runner-owner.json"),
+            database: serde_json::to_value(&database).map_err(|_| ServiceError::Unavailable)?,
+            native: Vec::new(),
+            realms: HashMap::new(),
+        };
         let mut seen = HashMap::new();
         for (realm, path, owner_root) in states {
             let state = Directory::inspect(path)?;
@@ -526,7 +526,7 @@ impl WorkspaceRegistry {
                 if old_root != &owner_root {
                     return Err(ServiceError::InvalidConfiguration);
                 }
-                realms.insert(realm.clone(), *index);
+                layout.realms.insert(realm.clone(), *index);
                 continue;
             }
             #[cfg(target_os = "linux")]
@@ -575,21 +575,9 @@ impl WorkspaceRegistry {
             let visible = visible_state_path(&state)?;
             let parent = visible.parent().ok_or(ServiceError::InvalidConfiguration)?;
             let home_base = owner_root.join(".agent-runner-server-realms");
-            ensure_private_directory(&home_base)?;
             let inode_directory = home_base.join(format!("i{:x}-{:x}", state.device, state.inode));
-            ensure_private_directory(&inode_directory)?;
-            let inode_record = serde_json::json!({"database":database,"state_device":state.device,"state_inode":state.inode});
-            let (inode_guard, inode_fresh) =
-                lock_owner_file(&inode_directory.join("owner.json"), &inode_record)?;
-            let inode_journal = journal::Journal::open(
-                &inode_directory.join("journal.jsonl"),
-                inode_fresh,
-                &inode_guard,
-                store,
-            )?;
-            guards.push(inode_guard);
             let mut directory = parent.join(".agent-runner-server-realms");
-            ensure_private_directory(&directory)?;
+            let mut directories = vec![home_base, inode_directory.clone(), directory.clone()];
             let name = state
                 .resource_path
                 .file_name()
@@ -601,22 +589,200 @@ impl WorkspaceRegistry {
                     write!(&mut encoded, "{byte:02x}").map_err(|_| ServiceError::Unavailable)?;
                 }
                 directory.push(encoded);
-                ensure_private_directory(&directory)?;
+                directories.push(directory.clone());
             }
-            let record = serde_json::json!({"database":database,"state_device":state.device,"state_inode":state.inode,"state_resource":state.resource_path});
-            let (guard, _) = lock_owner_file(&directory.join("owner.json"), &record)?;
-            guards.push(guard);
-            let index = journals.len();
-            journals.push(inode_journal);
-            realms.insert(realm.clone(), index);
-            seen.insert((state.device, state.inode), (index, owner_root));
+            let inode_record = serde_json::json!({"database":database,"state_device":state.device,"state_inode":state.inode});
+            let mut path_record = inode_record.clone();
+            path_record["state_resource"] = serde_json::json!(state.resource_path);
+            let identity = (state.device, state.inode);
+            layout.native.push(NativeOwner {
+                directories,
+                inode: inode_directory.join("owner.json"),
+                inode_record,
+                path: directory.join("owner.json"),
+                path_record,
+                state,
+            });
+            // The common journal occupies index zero.
+            let index = layout.native.len();
+            layout.realms.insert(realm.clone(), index);
+            seen.insert(identity, (index, owner_root));
+        }
+        Ok(layout)
+    }
+
+    pub(crate) fn inspect_storage(
+        &self,
+        database: &Path,
+        states: &[(String, PathBuf, PathBuf)],
+        store: &crate::storage::SqliteStore,
+    ) -> Result<(), &'static str> {
+        let layout = self
+            .owner_layout(Some(database), states)
+            .map_err(|_| "owner_unverified")?;
+        let check = |path: &Path, expected: &serde_json::Value| {
+            existing_owner(path, expected, false)
+                .map_err(|e| match e {
+                    ServiceError::InvalidConfiguration => "owner_mismatch",
+                    _ => "owner_unverified",
+                })?
+                .ok_or("owner_missing")
+        };
+        let common = check(&layout.common, &layout.database)?;
+        journal::Journal::inspect(
+            &layout.common.with_file_name("runner-journal.jsonl"),
+            &common,
+            store,
+        )?;
+        for owner in layout.native {
+            owner.check_directories().map_err(|_| "owner_unverified")?;
+            check(&owner.path, &owner.path_record)?;
+            let inode = check(&owner.inode, &owner.inode_record)?;
+            journal::Journal::inspect(&owner.inode.with_file_name("journal.jsonl"), &inode, store)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acquire_owner(
+        &self,
+        database: &Path,
+        states: &[(String, PathBuf, PathBuf)],
+        store: &crate::storage::SqliteStore,
+    ) -> Result<WorkspaceOwnership, ServiceError> {
+        let layout = self.owner_layout(Some(database), states)?;
+        // Reject stale identities across all realms before creating anchors or recovering a journal.
+        layout.preflight()?;
+        let (guard, fresh) = lock_owner_file(&layout.common, &layout.database)?;
+        let mut journals = vec![journal::Journal::open(
+            &layout.common.with_file_name("runner-journal.jsonl"),
+            fresh,
+            &guard,
+            store,
+        )?];
+        let mut guards = vec![guard];
+        for owner in layout.native {
+            if !owner.state.unchanged() {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+            for directory in &owner.directories {
+                ensure_private_directory(directory)?;
+            }
+            let (inode, fresh) = lock_owner_file(&owner.inode, &owner.inode_record)?;
+            let (path, _) = lock_owner_file(&owner.path, &owner.path_record)?;
+            journals.push(journal::Journal::open(
+                &owner.inode.with_file_name("journal.jsonl"),
+                fresh,
+                &inode,
+                store,
+            )?);
+            guards.extend([inode, path]);
         }
         Ok(WorkspaceOwnership {
             _guards: guards,
             journals,
-            realms,
+            realms: layout.realms,
         })
     }
+}
+
+struct OwnerLayout {
+    common: PathBuf,
+    database: serde_json::Value,
+    native: Vec<NativeOwner>,
+    realms: HashMap<String, usize>,
+}
+
+struct NativeOwner {
+    directories: Vec<PathBuf>,
+    state: Directory,
+    inode: PathBuf,
+    inode_record: serde_json::Value,
+    path: PathBuf,
+    path_record: serde_json::Value,
+}
+
+impl OwnerLayout {
+    fn preflight(&self) -> Result<(), ServiceError> {
+        let common = existing_owner(&self.common, &self.database, true)?;
+        if common.is_none() {
+            require_absent_journal(&self.common.with_file_name("runner-journal.jsonl"))?;
+        } else if self.database.is_null() {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+        for owner in &self.native {
+            owner.check_directories()?;
+            let inode = existing_owner(&owner.inode, &owner.inode_record, true)?;
+            let path = existing_owner(&owner.path, &owner.path_record, true)?;
+            if inode.is_none() {
+                if path.is_some() {
+                    return Err(ServiceError::InvalidConfiguration);
+                }
+                require_absent_journal(&owner.inode.with_file_name("journal.jsonl"))?;
+            } else if self.database.is_null() {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NativeOwner {
+    fn check_directories(&self) -> Result<(), ServiceError> {
+        for path in &self.directories {
+            match fs::symlink_metadata(path) {
+                Ok(m) if m.is_dir() => private_directory(path)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(ServiceError::InvalidConfiguration),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn require_absent_journal(path: &Path) -> Result<(), ServiceError> {
+    for ext in ["jsonl", "epoch", "seq", "intent"] {
+        if !matches!(fs::symlink_metadata(path.with_extension(ext)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+    }
+    Ok(())
+}
+
+fn existing_owner(
+    path: &Path,
+    expected: &serde_json::Value,
+    startup: bool,
+) -> Result<Option<File>, ServiceError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ServiceError::Unavailable),
+    };
+    validate_owner_file(&file)?;
+    if startup {
+        // Preserve the busy-owner error without trusting a record still being written.
+        file.try_lock_shared()
+            .map_err(|_| ServiceError::AlreadyRunning)?;
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(16_385)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ServiceError::Unavailable)?;
+    if bytes.len() > 16_384
+        || crate::validation::parse_unique_json(&bytes).ok().as_ref() != Some(expected)
+    {
+        return Err(ServiceError::InvalidConfiguration);
+    }
+    Ok(Some(file))
 }
 
 pub(crate) struct WorkspaceOwnership {
@@ -682,6 +848,24 @@ impl WorkspaceOwnership {
     }
 }
 
+fn validate_owner_file(_file: &File) -> Result<(), ServiceError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = _file.metadata().map_err(|_| ServiceError::Unavailable)?;
+        // SAFETY: geteuid reads the current process credential without modifying it.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != uid
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+    }
+    Ok(())
+}
+
 fn lock_owner_file(path: &Path, record: &serde_json::Value) -> Result<(File, bool), ServiceError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -701,20 +885,7 @@ fn lock_owner_file(path: &Path, record: &serde_json::Value) -> Result<(File, boo
         }
         Err(_) => return Err(ServiceError::Unavailable),
     };
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let metadata = file.metadata().map_err(|_| ServiceError::Unavailable)?;
-        // SAFETY: geteuid reads the current process credential without modifying it.
-        let uid = unsafe { libc::geteuid() };
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-    }
+    validate_owner_file(&file)?;
     file.try_lock().map_err(|_| ServiceError::AlreadyRunning)?;
     let mut bytes = Vec::new();
     (&mut file)

@@ -1120,6 +1120,95 @@ fn native_state_backend(root: &Path, wait: bool) -> Arc<WorkspaceBackend> {
 }
 
 #[tokio::test]
+async fn native_identity_drift_cannot_install_replacement_anchors() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    prepare_directories(root);
+    let state = root.join("native_state");
+    let running = service(root, native_state_backend(root, false), access()).await;
+    running.shutdown().await.unwrap();
+    let anchors = root.join(".agent-runner-server-realms");
+    let inode_dir = || {
+        let m = fs::metadata(&state).unwrap();
+        anchors.join(format!("i{:x}-{:x}", m.dev(), m.ino()))
+    };
+    let original = inode_dir();
+    let path_owner = anchors.join("r6e61746976655f7374617465/owner.json");
+    let bytes = fs::read(&path_owner).unwrap();
+    let db = root.join("runs.sqlite");
+    let baseline = fs::read(&db).unwrap();
+
+    // Keep the same inode number but simulate a path anchor from an earlier mount.
+    let mut stale: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    stale["state_device"] = json!(fs::metadata(&state).unwrap().dev() ^ 1);
+    let stale = serde_json::to_vec(&stale).unwrap();
+    fs::write(&path_owner, &stale).unwrap();
+    fs::rename(&original, root.join("saved-inode")).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!original.exists());
+    assert_eq!(fs::read(&path_owner).unwrap(), stale);
+    fs::write(&path_owner, &bytes).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!original.exists());
+    fs::rename(root.join("saved-inode"), &original).unwrap();
+
+    fs::rename(&state, root.join("saved-state")).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!inode_dir().exists());
+    fs::remove_dir(&state).unwrap();
+    fs::rename(root.join("saved-state"), &state).unwrap();
+    assert_eq!(fs::read(&db).unwrap(), baseline);
+    assert_eq!(fs::read(path_owner).unwrap(), bytes);
+    drop(maintenance(root, native_state_backend(root, false)).unwrap());
+}
+
+#[tokio::test]
+async fn independent_development_store_preserves_original_replay_and_identity() {
+    use std::fs;
+    let old = tempdir().unwrap();
+    let new = tempdir().unwrap();
+    let root = old.path();
+    prepare_directories(root);
+    prepare_directories(new.path());
+    let access = access();
+    let client = access.authenticate("client", &[7; 32]).unwrap();
+    let request = body("a", "preserve", json!({"mode":"new"}));
+    let original = service(root, native_state_backend(root, false), access.clone()).await;
+    let first = original.start(&client, &request).await.unwrap();
+    assert_eq!(
+        terminal(&original, &client, &first.run_id).await,
+        "succeeded"
+    );
+    original.shutdown().await.unwrap();
+    let db = root.join("runs.sqlite");
+    let saved = root.join("saved");
+    fs::rename(&db, &saved).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    assert!(!db.exists());
+    fs::copy(&saved, &db).unwrap();
+    assert!(maintenance(root, native_state_backend(root, false)).is_err());
+    fs::rename(&saved, &db).unwrap();
+    let snapshot = fs::read(&db).unwrap();
+    let fresh = service(
+        new.path(),
+        native_state_backend(new.path(), false),
+        access.clone(),
+    )
+    .await;
+    let other = fresh.start(&client, &request).await.unwrap();
+    assert_ne!(first.run_id, other.run_id);
+    assert_eq!(terminal(&fresh, &client, &other.run_id).await, "succeeded");
+    fresh.shutdown().await.unwrap();
+    assert_eq!(fs::read(&db).unwrap(), snapshot);
+    let restored = service(root, native_state_backend(root, false), access).await;
+    let replay = restored.start(&client, &request).await.unwrap();
+    assert_eq!(first.run_id, replay.run_id);
+    assert!(replay.replay);
+    restored.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn maintenance_abandons_an_unbound_session_and_unblocks_the_realm() {
     let temp = tempdir().unwrap();
     prepare_directories(temp.path());

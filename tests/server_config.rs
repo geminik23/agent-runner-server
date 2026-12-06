@@ -218,6 +218,111 @@ fn doctor_isolates_profiles_and_runs_only_requested_version_checks() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn doctor_checks_workspace_ancestors_per_profile_without_materializing_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    secret(&root.join("secret"));
+    for name in ["owner", ".codex", "isolated", "work", "managed"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut config = settings(48001);
+    config["workspaces"] = json!({"ownership_directory":"owner","entries":[
+        {"id":"workspace","revision":"v1","access":"exclusive","location":{"kind":"existing","path":"work"}},
+        {"id":"managed","revision":"v1","access":"exclusive","location":{"kind":"managed","root":"managed","max_sessions":8}}
+    ]});
+    let mut cli: Value =
+        serde_json::from_str(include_str!("../examples/cli-profiles/codex.json")).unwrap();
+    cli["platform"] = json!({});
+    cli["program"] = json!("/usr/bin/true");
+    cli["helper_program"] = json!(env!("CARGO_BIN_EXE_agent-runner-cli-helper"));
+    config["run"]["cleanup_grace_ms"] = json!(6000);
+    config["profiles"].as_array_mut().unwrap().push(json!({"profile_id":"cli","revision":"v1","workspaces":["workspace","managed"],"max_input_bytes":4096,"cli":cli}));
+    let file = root.join("config.json");
+    write_config(&file, &config);
+    let ok = check_report(root, &["--json", "--profile", "cli"], true);
+    assert!(
+        ok["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["workspace"] == "managed" && c["status"] == "skipped")
+    );
+    fs::rename(root.join("work"), root.join("original")).unwrap();
+    fs::create_dir_all(root.join("work/.codex")).unwrap();
+    let bad = check_report(root, &["--json"], false);
+    assert!(
+        bad["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["profile"] == "cli"
+                && c["workspace"] == "workspace"
+                && c["reason"] == "unsupported_workspace_configuration")
+    );
+    check_report(root, &["--json", "--profile", "profile"], true);
+    fs::remove_dir(root.join("work/.codex")).unwrap();
+    config["profiles"][1]["cli"]["environment"]["default_state_directory"] = json!("isolated");
+    write_config(&file, &config);
+    let isolated = check_report(root, &["--json", "--profile", "cli"], false);
+    assert_eq!(
+        isolated["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["reason"] == "unsupported_workspace_configuration")
+            .count(),
+        2
+    );
+    assert!(!root.join("runs.sqlite").exists());
+    for name in ["owner", "managed", "isolated"] {
+        assert_eq!(fs::read_dir(root.join(name)).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn storage_diagnostic_is_opt_in_and_refuses_ambiguous_snapshots() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    secret(&root.join("secret"));
+    let mut config = settings(48001);
+    let name = "snapshot#1?mode=rw.sqlite";
+    config["database"] = json!(name);
+    write_config(&root.join("config.json"), &config);
+    let path = root.join(name);
+    let inspect = |pass| check_report(root, &["--json", "--storage"], pass);
+    assert_eq!(inspect(false)["checks"][4]["status"], "unknown");
+    assert!(!path.exists());
+    drop(agent_runner_server::storage::SqliteStore::open(&path).unwrap());
+    assert_eq!(inspect(true)["checks"][4]["status"], "ok");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = root.join(format!("{name}{suffix}"));
+        fs::write(&sidecar, b"PRIVATE").unwrap();
+        assert_eq!(
+            inspect(false)["checks"][4]["reason"],
+            "database_sidecar_unverified"
+        );
+        assert_eq!(fs::read(&sidecar).unwrap(), b"PRIVATE");
+        fs::remove_file(sidecar).unwrap();
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TRIGGER attempt_prompt_snapshots_immutable")
+        .unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    check_report(root, &["--json"], true);
+    assert_eq!(
+        inspect(false)["checks"][4]["reason"],
+        "database_incompatible"
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+    assert!(!doctor(root, &["--storage", "--storage"]).status.success());
+}
+
 #[test]
 fn trusted_configuration_rejects_invalid_limits_unknown_fields_and_public_binding() {
     let temp = tempdir().unwrap();
@@ -843,6 +948,8 @@ async fn input_policy_is_opt_in_and_uses_a_dedicated_key() {
     value["retention"] = json!({"request_digest_key_file":"digest"});
     write_config(&config, &value);
     fs::write(root.join("digest"), "52".repeat(32)).unwrap();
+    let report = check_report(root, &["--storage", "--json"], false);
+    assert_eq!(report["checks"][4]["reason"], "input_policy_unverified");
     assert!(matches!(
         PreparedServer::load(&config).unwrap().start().await,
         Err(agent_runner_server::server::ServerError::Service(

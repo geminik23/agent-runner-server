@@ -364,7 +364,9 @@ async fn unpinned_replay_preserves_metadata_when_another_profile_fails_preflight
         meta["runtime"]["observed_version"],
         example_profile("claude")["version"]["expected_stdout"]
     );
-    assert_eq!(meta["usage"]["status"], "unavailable");
+    assert_eq!(meta["usage"]["status"], "partial");
+    assert_eq!(meta["usage"]["observations"][0]["tokens"]["input"], 123);
+    assert!(meta["usage"]["invocation"].is_null());
     let result = mcp(&client, &url, &bearer, "runs_result", args.clone()).await;
     let payload: Value = serde_json::from_str(result["data"].as_str().unwrap()).unwrap();
     assert_eq!(
@@ -400,6 +402,105 @@ async fn unpinned_replay_preserves_metadata_when_another_profile_fails_preflight
     );
     assert!(!temp.path().join("fake-codex.calls").exists());
     stop_live_daemon(child).await;
+    let (child, client, url, bearer) = start_fixture(temp.path(), port).await;
+    assert_eq!(
+        mcp(
+            &client,
+            &url,
+            &bearer,
+            "runs_metadata",
+            json!({"run_id":run})
+        )
+        .await,
+        meta
+    );
+    stop_live_daemon(child).await;
+}
+
+#[tokio::test]
+async fn custom_probe_and_unreviewed_modes_cannot_enable_usage() {
+    let (temp, _cleanup, port, _) = isolated_fixture();
+    let file = temp.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    // Both fixtures still emit recognizable version strings and valid outer usage fields.
+    config["profiles"][0]["cli"]["version"] =
+        json!({"args":["--version","custom"],"accept_any":true});
+    config["profiles"][1]["cli"]["new_args"][2] = json!("stream-json");
+    std::fs::write(file, serde_json::to_vec(&config).unwrap()).unwrap();
+    let (child, client, url, bearer) = start_fixture(temp.path(), port).await;
+    for (profile, workspace) in [("codex", "a"), ("claude", "b")] {
+        let body = json!({"profile_id":profile,"workspace_id":workspace,"idempotency_key":profile,"input":{"request":"fixture"}});
+        let receipt = rest_start(&client, &url, &bearer, &body, 202).await;
+        let run = receipt["run_id"].as_str().unwrap();
+        wait_success(&client, &url, &bearer, run, profile).await;
+        let meta = mcp(
+            &client,
+            &url,
+            &bearer,
+            "runs_metadata",
+            json!({"run_id":run}),
+        )
+        .await;
+        assert_eq!(meta["usage"]["status"], "unavailable");
+    }
+    stop_live_daemon(child).await;
+}
+
+#[tokio::test]
+async fn offline_storage_inspection_never_repairs_or_reassigns_records() {
+    let (temp, _cleanup, port, _) = isolated_fixture();
+    let root = temp.path();
+    let storage = |ok: bool| {
+        let output = isolated_command(root)
+            .args(["doctor", "--storage", "--json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), ok, "{report}");
+        assert!(output.stderr.is_empty());
+        assert!(!report.to_string().contains(root.to_str().unwrap()));
+        report["checks"].as_array().unwrap().last().unwrap().clone()
+    };
+    assert_eq!(storage(false)["reason"], "database_unavailable");
+    let db = root.join("runs.sqlite");
+    assert!(!db.exists());
+    let (child, client, url, bearer) = start_fixture(root, port).await;
+    let body = json!({"profile_id":"codex","workspace_id":"a","idempotency_key":"offline","input":{"request":"fixture"}});
+    let receipt = rest_start(&client, &url, &bearer, &body, 202).await;
+    wait_success(
+        &client,
+        &url,
+        &bearer,
+        receipt["run_id"].as_str().unwrap(),
+        "offline",
+    )
+    .await;
+    stop_live_daemon(child).await;
+    let before = std::fs::read(&db).unwrap();
+    let journal = root.join("owner/runner-journal.jsonl");
+    let journal_before = std::fs::read(&journal).unwrap();
+    assert_eq!(storage(true)["status"], "ok");
+    let intent = journal.with_extension("intent");
+    std::fs::write(&intent, b"PRIVATE").unwrap();
+    assert_eq!(storage(false)["reason"], "checkpoint_unverified");
+    assert_eq!(std::fs::read(&intent).unwrap(), b"PRIVATE");
+    std::fs::remove_file(intent).unwrap();
+    let seq = journal.with_extension("seq");
+    let original = std::fs::read(&seq).unwrap();
+    std::fs::write(&seq, b"00000000000000000001\n").unwrap();
+    assert_eq!(storage(false)["reason"], "journal_pending");
+    assert_eq!(std::fs::read(&seq).unwrap(), b"00000000000000000001\n");
+    std::fs::write(seq, original).unwrap();
+    let [_, path] = native_owner_records(&root.join("home/.codex"), &account_home()).unwrap();
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["state_device"] = json!(0);
+    let changed = serde_json::to_vec(&record).unwrap();
+    std::fs::write(&path, &changed).unwrap();
+    assert_eq!(storage(false)["reason"], "owner_mismatch");
+    assert_eq!(std::fs::read(path).unwrap(), changed);
+    assert_eq!(std::fs::read(journal).unwrap(), journal_before);
+    assert_eq!(std::fs::read(db).unwrap(), before);
+    assert!(!root.join("runs.sqlite-shm").exists());
 }
 
 #[tokio::test]

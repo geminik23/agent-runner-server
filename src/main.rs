@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "usage:
   agent-runner-server --config <path>
-  agent-runner-server --config <path> doctor [--profile <id>] [--json] [--probe]
+  agent-runner-server --config <path> doctor [--profile <id>] [--json] [--probe] [--storage]
   agent-runner-server --config <path> quarantine list
   agent-runner-server --config <path> quarantine release <run_id> --confirm-no-cli-process [--owner <id> --client <id>]
 
@@ -67,11 +67,13 @@ async fn run_doctor(path: OsString, args: &[OsString]) -> ExitCode {
     let mut profile = None;
     let mut json = false;
     let mut probe = false;
+    let mut storage = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--json") if !json => json = true,
             Some("--probe") if !probe => probe = true,
+            Some("--storage") if !storage => storage = true,
             Some("--profile") if profile.is_none() => {
                 profile = args
                     .next()
@@ -88,7 +90,8 @@ async fn run_doctor(path: OsString, args: &[OsString]) -> ExitCode {
             }
         }
     }
-    let report = doctor::inspect(std::path::Path::new(&path), profile, probe).await;
+    let report =
+        doctor::inspect_with_storage(std::path::Path::new(&path), profile, probe, storage).await;
     if json {
         println!("{}", serde_json::json!(report));
     } else {

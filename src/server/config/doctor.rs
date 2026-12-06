@@ -1,4 +1,4 @@
-//! Offline configuration checks. No service, database or workspace ownership is opened here.
+//! Offline checks. Database inspection is opt-in and never claims or reconciles ownership.
 
 use std::path::Path;
 
@@ -16,12 +16,14 @@ struct Check {
     check: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
 }
 
-/// Contains only validated profile IDs and fixed diagnostic labels, never command output.
+/// Contains only validated identifiers and diagnostic labels, never command output.
 #[derive(Serialize)]
 pub struct Report {
     ok: bool,
@@ -46,6 +48,7 @@ impl Report {
         self.checks.push(Check {
             check,
             profile: profile.map(str::to_owned),
+            workspace: None,
             status,
             reason: reason.map(str::to_owned),
         });
@@ -57,6 +60,9 @@ impl std::fmt::Display for Report {
         writeln!(f, "{} {}", self.os, self.architecture)?;
         for check in &self.checks {
             if let Some(id) = &check.profile {
+                write!(f, "[{id}] ")?;
+            }
+            if let Some(id) = &check.workspace {
                 write!(f, "[{id}] ")?;
             }
             write!(f, "{}: {}", check.check, check.status)?;
@@ -88,7 +94,9 @@ fn check_access(
     common: &Common,
     selected: &[String],
     cli: &CliBackend,
-) -> Result<(), &'static str> {
+    name: &str,
+    report: &mut Report,
+) -> Result<bool, &'static str> {
     let read = libc::R_OK | libc::X_OK;
     let write = read | libc::W_OK;
     if !cli.state_directory().is_some_and(|p| accessible(p, write)) {
@@ -98,22 +106,50 @@ fn check_access(
     if !accessible(&registry.ownership_directory, write) {
         return Err("ownership_access_denied");
     }
+    let mut passed = true;
     for entry in &registry.entries {
-        if selected.contains(&entry.id) {
-            let allowed = match &entry.location {
-                WorkspaceLocation::Existing { path } => accessible(path, read),
-                WorkspaceLocation::Managed { root, .. } => accessible(root, write),
-            };
-            if !allowed {
-                return Err("workspace_access_denied");
-            }
+        if !selected.contains(&entry.id) {
+            continue;
         }
+        let (path, managed) = match &entry.location {
+            WorkspaceLocation::Existing { path } => (path, false),
+            WorkspaceLocation::Managed { root, .. } => (root, true),
+        };
+        let (status, reason) = if !accessible(path, if managed { write } else { read }) {
+            ("failed", "workspace_access_denied")
+        } else if !path.canonicalize().is_ok_and(|p| cli.workspace_allowed(&p)) {
+            ("failed", "unsupported_workspace_configuration")
+        } else if managed {
+            // Only the root exists before a managed session is materialized.
+            ("skipped", "managed_session_not_checked")
+        } else {
+            continue;
+        };
+        passed &= status != "failed";
+        report.ok &= status != "failed";
+        report.checks.push(Check {
+            check: "workspace",
+            profile: Some(name.to_owned()),
+            workspace: Some(entry.id.clone()),
+            status,
+            reason: Some(reason.to_owned()),
+        });
     }
-    Ok(())
+    Ok(passed)
 }
 
 /// Check a trusted local configuration. Only explicit probes may invoke version commands.
 pub async fn inspect(path: &Path, selected: Option<&str>, probe: bool) -> Report {
+    inspect_with_storage(path, selected, probe, false).await
+}
+
+/// With storage enabled, the operator must stop all writers before inspecting the snapshot.
+pub async fn inspect_with_storage(
+    path: &Path,
+    selected: Option<&str>,
+    probe: bool,
+    storage: bool,
+) -> Report {
     let mut report = Report {
         ok: true,
         os: std::env::consts::OS,
@@ -169,6 +205,8 @@ pub async fn inspect(path: &Path, selected: Option<&str>, probe: bool) -> Report
         false
     };
     let root = path.parent().unwrap_or(Path::new("."));
+    let selected_count = profiles.len();
+    let mut backends = Vec::new();
     for profile in profiles {
         let version_only = profile
             .cli
@@ -183,18 +221,27 @@ pub async fn inspect(path: &Path, selected: Option<&str>, probe: bool) -> Report
             continue;
         }
         let cli = match profile.prepare(root, &common) {
-            Ok((_, cli)) => cli,
+            Ok((backend, cli)) => {
+                if storage {
+                    backends.push(backend);
+                }
+                cli
+            }
             Err(reason) => {
                 report.record("profile", name, "failed", Some(reason));
                 continue;
             }
         };
         #[cfg(target_os = "linux")]
-        if let Some(backend) = &cli
-            && let Err(reason) = check_access(&common, &workspaces, backend)
-        {
-            report.record("profile", name, "failed", Some(reason));
-            continue;
+        if let Some(backend) = &cli {
+            match check_access(&common, &workspaces, backend, &id, &mut report) {
+                Ok(true) => (),
+                Ok(false) => continue,
+                Err(reason) => {
+                    report.record("profile", name, "failed", Some(reason));
+                    continue;
+                }
+            }
         }
         report.record("profile", name, "ok", None);
         let Some(cli) = cli else {
@@ -220,9 +267,47 @@ pub async fn inspect(path: &Path, selected: Option<&str>, probe: bool) -> Report
             continue;
         }
         match cli.probe(CancellationToken::new()).await {
-            Ok(None) => report.record("versions", name, "ok", None),
-            Ok(Some(_)) => report.record("versions", name, "ok", Some("cli_version_unpinned")),
+            Ok(_) => report.record(
+                "versions",
+                name,
+                "ok",
+                cli.unpinned().then_some("cli_version_unpinned"),
+            ),
             Err(reason) => report.record("versions", name, "failed", Some(reason)),
+        }
+    }
+    if storage {
+        let check = || {
+            let mut store = crate::storage::SqliteStore::diagnostic_snapshot(&common.database)?;
+            store
+                .configure_inputs(common.inputs)
+                .map_err(|_| "input_policy_unverified")?;
+            if let Some(config) = common.workspaces {
+                if backends.len() != selected_count {
+                    return Err("owner_unverified");
+                }
+                let states =
+                    crate::application::owned_states(&backends).map_err(|_| "owner_unverified")?;
+                let registry = super::WorkspaceRegistry::prepare(config, Path::new("."))
+                    .map_err(|_| "owner_unverified")?;
+                registry.inspect_storage(&common.database, &states, &store)?;
+            } else if store
+                .has_unsettled_workspace_jobs()
+                .map_err(|_| "database_unverified")?
+            {
+                return Err("workspace_required");
+            }
+            Ok(())
+        };
+        match check() {
+            Ok(()) => report.record("storage", None, "ok", None),
+            Err(reason) => {
+                let status = match reason {
+                    "database_incompatible" | "owner_mismatch" | "journal_mismatch" => "failed",
+                    _ => "unknown",
+                };
+                report.record("storage", None, status, Some(reason));
+            }
         }
     }
     report
