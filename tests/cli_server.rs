@@ -343,6 +343,117 @@ async fn start_fixture(root: &Path, port: u16) -> (ChildGuard, reqwest::Client, 
 }
 
 #[tokio::test]
+async fn capacity_limits_skip_full_groups_and_expire_unstarted_cli_runs() {
+    for workers in [1, 2] {
+        let (temp, _cleanup, port, _) = isolated_fixture();
+        let root = temp.path();
+        let file = root.join("config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        config["run"]["max_workers"] = json!(workers);
+        config["run"]["queue_timeout_ms"] = json!(700);
+        config["run"]["max_outstanding"] = json!(3);
+        config["resource_groups"] = json!([{"id":"pool","max_concurrent":1}]);
+        for i in [0, 1] {
+            config["profiles"][i]["resource_group"] = json!("pool");
+        }
+        config["profiles"].as_array_mut().unwrap().push(json!({"profile_id":"free","revision":"v1","scenario":"success","workspaces":["free"],"max_input_bytes":4096}));
+        config["clients"][0]["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("free"));
+        std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+        let script = root.join("fake-claude");
+        let slow = std::fs::read_to_string(&script).unwrap().replace(
+            "cat >/dev/null",
+            "cat >/dev/null\nwhile [ ! -f ../release ]; do sleep 0.05; done",
+        );
+        std::fs::write(&script, slow).unwrap();
+        let (child, client, url, bearer) = start_fixture(root, port).await;
+        let body = |p: &str, w: &str| json!({"profile_id":p,"workspace_id":w,"idempotency_key":p,"input":{"request":"fixture"}});
+        let first = rest_start(&client, &url, &bearer, &body("claude", "b"), 202).await;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !root.join("fake-claude.calls").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let b = body("codex", "a");
+        let second = rest_start(&client, &url, &bearer, &b, 202).await;
+        let replay = mcp(&client, &url, &bearer, "agents_start", b.clone()).await;
+        assert_eq!(replay["run_id"], second["run_id"]);
+        assert_eq!(replay["replay"], true);
+        let mut conflict = b.clone();
+        conflict["input"]["request"] = json!("changed");
+        rest_start(&client, &url, &bearer, &conflict, 409).await;
+        for field in ["resource_group", "queue_timeout_ms"] {
+            let mut invalid = b.clone();
+            invalid[field] = json!(1);
+            rest_start(&client, &url, &bearer, &invalid, 400).await;
+        }
+        let get = |path: &str| {
+            client
+                .get(format!("{url}/v1/operations/{path}"))
+                .bearer_auth(&bearer)
+                .send()
+        };
+        let status: Value = get("status").await.unwrap().json().await.unwrap();
+        assert_eq!(status["workers_full"], workers == 1);
+        assert_eq!(status["saturated"], false);
+        assert_eq!(status["queue_timeout_ms"], 700);
+        let report: Value = get("profiles").await.unwrap().json().await.unwrap();
+        for profile in report["profiles"].as_array().unwrap() {
+            if matches!(profile["profile_id"].as_str(), Some("codex" | "claude")) {
+                assert_eq!(
+                    profile["capacity"],
+                    json!({"max_concurrent":1,"held":1,"queued":1,"quarantined":0,"full":true})
+                );
+            } else {
+                assert!(profile.get("capacity").is_none());
+            }
+        }
+        if workers == 2 {
+            let free = rest_start(&client, &url, &bearer, &body("free", "free"), 202).await;
+            wait_success(
+                &client,
+                &url,
+                &bearer,
+                free["run_id"].as_str().unwrap(),
+                "independent",
+            )
+            .await;
+        }
+        let run = second["run_id"].as_str().unwrap();
+        wait_for_outcome(&client, &url, &bearer, run, "expired", "timed_out").await;
+        let evidence = mcp(
+            &client,
+            &url,
+            &bearer,
+            "runs_evidence",
+            json!({"run_id":run}),
+        )
+        .await;
+        assert_eq!(evidence["evidence"]["phase"], "queue");
+        assert_eq!(evidence["evidence"]["dispatch"], "proven_unstarted");
+        assert!(!root.join("fake-codex.calls").exists());
+        std::fs::write(root.join("release"), b"ok").unwrap();
+        wait_success(
+            &client,
+            &url,
+            &bearer,
+            first["run_id"].as_str().unwrap(),
+            "holder",
+        )
+        .await;
+        assert_eq!(
+            rest_start(&client, &url, &bearer, &b, 200).await["run_id"],
+            run
+        );
+        stop_live_daemon(child).await;
+    }
+}
+
+#[tokio::test]
 async fn unpinned_replay_preserves_metadata_when_another_profile_fails_preflight() {
     let (temp, _cleanup, port, _) = isolated_fixture();
     let file = temp.path().join("config.json");
@@ -813,6 +924,11 @@ async fn helper_cleans_up_a_running_fixture_on_stop_and_daemon_loss() {
     for (crash, cooperative) in [(false, true), (false, false), (true, false)] {
         let (temp, _anchors, port, _) = isolated_fixture();
         let root = temp.path();
+        let file = root.join("config.json");
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        config["resource_groups"] = json!([{"id":"pool","max_concurrent":1}]);
+        config["profiles"][1]["resource_group"] = json!("pool");
+        std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
         let script = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo '2.1.286 (Claude Code)'; exit 0; fi
 cat >/dev/null
@@ -909,6 +1025,23 @@ wait
             1,
             "{summary}"
         );
+        let profiles: Value = client
+            .get(format!("{url}/v1/operations/profiles"))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let profile = profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["profile_id"] == "claude")
+            .unwrap();
+        assert_eq!(profile["capacity"]["full"], !cooperative);
+        assert_eq!(profile["capacity"]["quarantined"], u64::from(!cooperative));
         stop_live_daemon(restarted).await;
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), started);
     }

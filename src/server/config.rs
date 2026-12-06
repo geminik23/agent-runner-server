@@ -42,6 +42,8 @@ struct Configuration {
     clients: Vec<ClientSettings>,
     profiles: Vec<ProfileSettings>,
     #[serde(default)]
+    resource_groups: Vec<ResourceGroup>,
+    #[serde(default)]
     delivery: Option<crate::delivery::DeliveryConfig>,
     #[serde(default)]
     retention: Option<RetentionSettings>,
@@ -57,6 +59,20 @@ struct AccessSettings {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResourceGroup {
+    id: String,
+    max_concurrent: i64,
+}
+
+// Omission preserves existing policy; an explicit null must not silently remove a limit.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RunSettings {
     max_outstanding: usize,
     max_workers: usize,
@@ -67,6 +83,8 @@ struct RunSettings {
     max_result_bytes: usize,
     max_page_size: usize,
     run_timeout_ms: u64,
+    #[serde(default, deserialize_with = "present")]
+    queue_timeout_ms: Option<i64>,
     cleanup_grace_ms: u64,
     poll_interval_ms: u64,
 }
@@ -106,6 +124,8 @@ struct ClientSettings {
 #[serde(deny_unknown_fields)]
 struct ProfileSettings {
     profile_id: String,
+    #[serde(default, deserialize_with = "present")]
+    resource_group: Option<String>,
     revision: String,
     workspaces: Vec<String>,
     max_input_bytes: usize,
@@ -152,6 +172,7 @@ struct RetentionSettings {
     request_digest_key_file: Option<PathBuf>,
 }
 struct Common {
+    capacity: crate::storage::capacity::CapacityPolicy,
     inputs: Option<crate::storage::inputs::InputPolicy>,
     listen: SocketAddr,
     database: PathBuf,
@@ -194,6 +215,36 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
         || config.profiles.is_empty()
     {
         return Err("invalid_server_settings".into());
+    }
+    let mut capacity = crate::storage::capacity::CapacityPolicy::default();
+    if let Some(timeout) = config.run.queue_timeout_ms {
+        let now = crate::storage::service::wall_clock_ms().map_err(|_| "clock_unavailable")?;
+        if timeout <= 0 || now.checked_add(timeout).is_none() {
+            return Err("invalid_queue_timeout".into());
+        }
+        capacity.queue_timeout_ms = Some(timeout);
+    }
+    for group in config.resource_groups {
+        if !crate::access::valid_identifier(&group.id)
+            || group.id.len() > config.access.max_identifier_bytes
+            || group.max_concurrent <= 0
+            || capacity
+                .groups
+                .insert(group.id, group.max_concurrent)
+                .is_some()
+        {
+            return Err("invalid_resource_group".into());
+        }
+    }
+    for profile in &config.profiles {
+        if let Some(id) = &profile.resource_group {
+            if !capacity.groups.contains_key(id) {
+                return Err("unknown_resource_group".into());
+            }
+            capacity
+                .profiles
+                .insert(profile.profile_id.clone(), id.clone());
+        }
     }
     let mut retention = None;
     let mut inputs = None;
@@ -353,6 +404,7 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
 
     Ok((
         Common {
+            capacity,
             listen: config.listen,
             database: root.join(config.database),
             access,
@@ -475,7 +527,11 @@ impl PreparedServer {
             self.profiles,
             self.common.runs,
             self.common.delivery,
-            (self.common.retention, self.common.inputs),
+            crate::application::ServicePolicies {
+                retention: self.common.retention,
+                inputs: self.common.inputs,
+                capacity: self.common.capacity,
+            },
             self.common.workspaces,
         )
         .await

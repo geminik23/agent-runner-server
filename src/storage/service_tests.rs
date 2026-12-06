@@ -33,6 +33,7 @@ fn admission(key: &str) -> ServiceAdmission {
         independent_new_sessions: false,
         resume_session_id: None,
         resume_native_id: None,
+        admitted_ms: 1000,
         deadline_ms: 10_000,
         retention_ms: None,
         max_outstanding: 8,
@@ -2375,6 +2376,7 @@ fn finish_bound_with(
 #[test]
 fn settled_cleanup_keeps_only_the_failed_session_reserved() {
     let mut store = SqliteStore::open_in_memory().unwrap();
+    store.configure_capacity(capacity_policy(1, None)).unwrap();
     let session = finish_bound_with(&mut store, "failed", "native-failed", CleanupState::Settled);
     assert_eq!(
         store.quarantine_summary().unwrap().counts["session_only"],
@@ -2686,6 +2688,271 @@ fn capacity_distinguishes_conflict_from_worker_occupancy() {
     );
     assert!(queue(&next) >= 12);
     assert_eq!(db.occupancy().unwrap(), (0, 0));
+}
+
+fn capacity_policy(limit: i64, timeout: Option<i64>) -> super::capacity::CapacityPolicy {
+    super::capacity::CapacityPolicy {
+        groups: [("shared".into(), limit)].into(),
+        profiles: [
+            ("profile".into(), "shared".into()),
+            ("other".into(), "shared".into()),
+        ]
+        .into(),
+        queue_timeout_ms: timeout,
+    }
+}
+
+#[test]
+fn capacity_is_shared_across_profiles_and_namespaces_and_skips_blocked_jobs() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    let a = admission("a");
+    let mut b = admission("b");
+    b.namespace.client_id = "second".into();
+    b.profile_id = "other".into();
+    b.state_realm = "other".into();
+    let mut c = admission("c");
+    c.profile_id = "independent".into();
+    c.state_realm = "third".into();
+    for input in [&a, &b, &c] {
+        db.service_admit(input).unwrap();
+    }
+    let first = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(first.profile_id, "profile");
+    let third = db.service_claim(1000).unwrap().unwrap();
+    assert_eq!(third.profile_id, "independent");
+    assert!(db.service_claim(1000).unwrap().is_none());
+    let usage = db.group_usage().unwrap();
+    assert_eq!((usage["shared"].held, usage["shared"].queued), (1, 1));
+    assert!(matches!(
+        db.service_admit(&b).unwrap(),
+        AdmissionOutcome::Existing(_)
+    ));
+    assert!(db.service_launch(&first, 1000).unwrap());
+    db.service_stop(&a.namespace, &first.run_id, StopCause::Cancelled, 1001)
+        .unwrap();
+    assert!(db.service_claim(1001).unwrap().is_none());
+    db.service_finish(&first, &success(), 1002, 4096).unwrap();
+    let second = db.service_claim(1003).unwrap().unwrap();
+    assert_eq!(second.namespace, b.namespace);
+    assert_eq!(db.group_usage().unwrap()["shared"].held, 1);
+}
+
+#[test]
+fn capacity_recovery_preserves_uncertain_slots_until_offline_settlement() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("db");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(2, None)).unwrap();
+    for key in ["first", "second", "third"] {
+        let mut a = admission(key);
+        a.state_realm = key.to_string();
+        db.service_admit(&a).unwrap();
+    }
+    let first = db.service_claim(1000).unwrap().unwrap();
+    let second = db.service_claim(1000).unwrap().unwrap();
+    for job in [&first, &second] {
+        assert!(db.service_launch(job, 1001).unwrap());
+    }
+    drop(db);
+    let mut db = SqliteStore::open(&path).unwrap();
+    assert!(db.configure_capacity(Default::default()).is_err());
+    let mut moved = capacity_policy(1, None);
+    moved.groups.insert("new".into(), 2);
+    moved.profiles.insert("profile".into(), "new".into());
+    assert!(db.verify_capacity(&moved).is_err());
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    db.service_recover(1002).unwrap();
+    let usage = db.group_usage().unwrap();
+    assert_eq!((usage["shared"].held, usage["shared"].quarantined), (2, 2));
+    for job in [&first, &second] {
+        assert!(db.service_claim(1003).unwrap().is_none());
+        assert!(
+            db.abandon_unbound_session(&job.namespace, &job.run_id)
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        db.service_claim(1004).unwrap().unwrap().state_realm,
+        "third"
+    );
+}
+
+#[test]
+fn queue_deadline_is_consumed_only_by_the_first_claim_and_survives_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(1, Some(50))).unwrap();
+    let first = admission("a");
+    let second = admission("b");
+    db.service_admit(&first).unwrap();
+    let AdmissionOutcome::Accepted(waiting) = db.service_admit(&second).unwrap() else {
+        panic!()
+    };
+    let old = db.service_claim(1049).unwrap().unwrap();
+    assert_eq!(db.service_deadline_maintenance(1049).unwrap(), Some(1050));
+    drop(db);
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    db.service_recover(1050).unwrap();
+    assert_eq!(db.service_deadline_maintenance(1050).unwrap(), Some(10_000));
+    let next = db.service_claim(1051).unwrap().unwrap();
+    assert_eq!(next.run_id, old.run_id);
+    assert_ne!(next.claim_token, old.claim_token);
+    assert!(db.service_launch(&next, 1060).unwrap());
+    let v = db
+        .service_evidence(&second.namespace, &waiting.run_id, 4096)
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["state"], "timed_out");
+    assert_eq!(v["evidence"]["phase"], "queue");
+    assert_eq!(v["evidence"]["dispatch"], "proven_unstarted");
+    assert!(matches!(
+        db.service_admit(&second).unwrap(),
+        AdmissionOutcome::Existing(_)
+    ));
+}
+
+#[test]
+fn queue_deadline_excludes_expired_candidates_beyond_the_maintenance_page() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(super::capacity::CapacityPolicy {
+        queue_timeout_ms: Some(10),
+        ..Default::default()
+    })
+    .unwrap();
+    for i in 0..66 {
+        let mut a = admission(&format!("expire-{i}"));
+        a.max_outstanding = 80;
+        db.service_admit(&a).unwrap();
+    }
+    assert!(db.service_claim(1010).unwrap().is_none());
+    assert_eq!(db.service_deadline_maintenance(1010).unwrap(), None);
+    assert_eq!(db.occupancy().unwrap(), (0, 0));
+    for sql in [
+        "SELECT count(*) FROM results",
+        "SELECT count(*) FROM events WHERE kind='run.finished'",
+        "SELECT count(*) FROM runs WHERE state='timed_out'",
+        "SELECT count(*) FROM sessions WHERE reserved_run_id IS NULL",
+        "SELECT count(*) FROM attempts WHERE spawn_intent=0",
+    ] {
+        assert_eq!(
+            db.connection
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            66
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn capacity_skips_a_full_group_without_bypassing_workspace_order() {
+    let temp = tempdir().unwrap();
+    let registry = workspace_registry(temp.path());
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    for (key, path, profile) in [
+        ("holder", "read_b", "profile"),
+        ("waiting", "alias_a", "other"),
+        ("later", "sub_a", "free"),
+    ] {
+        let mut a = workspace_admission(key, path, &registry);
+        a.profile_id = profile.into();
+        db.service_admit(&a).unwrap();
+    }
+    let holder = db.service_claim(1000).unwrap().unwrap();
+    assert!(db.service_claim(1001).unwrap().is_none());
+    finish_before_launch(&mut db, &holder);
+    let waiting = db.service_claim(1002).unwrap().unwrap();
+    assert_eq!(waiting.profile_id, "other");
+    assert!(db.service_claim(1003).unwrap().is_none());
+    finish_before_launch(&mut db, &waiting);
+    assert_eq!(db.service_claim(1004).unwrap().unwrap().profile_id, "free");
+}
+
+#[test]
+fn capacity_concurrent_claims_share_the_same_sqlite_reservation() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("claims.sqlite");
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_capacity(capacity_policy(1, None)).unwrap();
+    for name in ["a", "b"] {
+        let mut a = admission(name);
+        a.state_realm = name.to_string();
+        db.service_admit(&a).unwrap();
+    }
+    let mut other = SqliteStore::open(&path).unwrap();
+    other.configure_capacity(capacity_policy(1, None)).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            barrier.wait();
+            db.service_claim(1000).unwrap()
+        });
+        barrier.wait();
+        let b = other.service_claim(1000).unwrap();
+        assert_ne!(a.join().unwrap().is_some(), b.is_some());
+    });
+    assert_eq!(db.occupancy().unwrap(), (1, 1));
+}
+
+#[test]
+fn capacity_claim_rollback_preserves_the_deadline_and_replay_at_saturation() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    db.configure_capacity(capacity_policy(1, Some(50))).unwrap();
+    let mut a = admission("first");
+    a.max_outstanding = 1;
+    let AdmissionOutcome::Accepted(run) = db.service_admit(&a).unwrap() else {
+        panic!()
+    };
+    let mut b = admission("second");
+    b.max_outstanding = 1;
+    assert!(matches!(db.service_admit(&b), Err(StorageError::QueueFull)));
+    assert!(matches!(
+        db.service_admit(&a),
+        Ok(AdmissionOutcome::Existing(_))
+    ));
+    db.connection.execute_batch("CREATE TEMP TRIGGER reject_claim BEFORE UPDATE OF state ON runs WHEN NEW.state='preparing' BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(db.service_claim(1049).is_err());
+    let usage = db.group_usage().unwrap();
+    assert_eq!((usage["shared"].held, usage["shared"].queued), (0, 1));
+    assert_eq!(db.service_deadline_maintenance(1049).unwrap(), Some(1050));
+    assert!(db.service_claim(1050).unwrap().is_none());
+    assert_eq!(
+        db.get_run(&a.namespace, &run.run_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "timed_out"
+    );
+    assert!(db.group_usage().unwrap().is_empty());
+}
+
+#[test]
+fn queue_deadline_clamps_and_wins_at_cancel_boundary() {
+    let mut db = SqliteStore::open_in_memory().unwrap();
+    let policy = capacity_policy(1, Some(30));
+    assert_eq!(policy.queue_deadline(1000, 1010).unwrap(), Some(1010));
+    assert!(policy.queue_deadline(i64::MAX - 1, i64::MAX).is_err());
+    db.configure_capacity(policy).unwrap();
+    for (time, expected) in [(1029, StopCause::Cancelled), (1030, StopCause::TimedOut)] {
+        let a = admission(&format!("cancel-{time}"));
+        let AdmissionOutcome::Accepted(run) = db.service_admit(&a).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            db.service_stop(&a.namespace, &run.run_id, StopCause::Cancelled, time)
+                .unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            db.service_stop(&a.namespace, &run.run_id, StopCause::Cancelled, time + 1)
+                .unwrap(),
+            None
+        );
+    }
 }
 
 #[test]

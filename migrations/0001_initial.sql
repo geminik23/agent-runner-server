@@ -195,6 +195,9 @@ CREATE TABLE service_jobs (
     workspace_id TEXT NOT NULL,
     state_realm TEXT NOT NULL,
     deadline_ms INTEGER NOT NULL,
+    -- Cleared on the first claim, even if recovery later returns the job to the queue.
+    queue_deadline_ms INTEGER CHECK (queue_deadline_ms IS NULL OR (queue_deadline_ms <= deadline_ms AND claim_token IS NULL)),
+    resource_group TEXT CHECK (resource_group IS NULL OR (length(resource_group) BETWEEN 1 AND 128 AND resource_group NOT GLOB '*[^a-zA-Z0-9_-]*')),
     claim_token TEXT,
     stop_cause TEXT CHECK (stop_cause IS NULL OR stop_cause IN ('cancelled', 'timed_out', 'interrupted')),
     independent_new_sessions INTEGER NOT NULL DEFAULT 0 CHECK (independent_new_sessions IN (0, 1)),
@@ -204,6 +207,18 @@ CREATE TABLE service_jobs (
 );
 
 CREATE INDEX service_jobs_queue ON service_jobs (queue_id, claim_token);
+CREATE INDEX sessions_reserved_run ON sessions (owner_id, client_id, reserved_run_id) WHERE reserved_run_id IS NOT NULL;
+
+-- The existing reservation is released atomically by settlement or offline maintenance.
+-- A settled process with only its session quarantined no longer consumes execution capacity.
+CREATE VIEW capacity_reservations AS
+SELECT j.profile_id, j.resource_group, r.state = 'queued' AS queued,
+       r.state NOT IN ('queued','preparing','running','validating') AS quarantined
+FROM sessions s
+JOIN service_jobs j ON j.owner_id=s.owner_id AND j.client_id=s.client_id AND j.run_id=s.reserved_run_id
+JOIN runs r ON r.owner_id=j.owner_id AND r.client_id=j.client_id AND r.run_id=j.run_id
+WHERE s.reserved_run_id IS NOT NULL
+  AND (r.state IN ('queued','preparing','running','validating') OR s.cleanup IS NOT 'settled');
 
 -- Skill selection and immutable prompt snapshots.
 CREATE TABLE skills (

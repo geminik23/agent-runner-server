@@ -1,5 +1,6 @@
 //! SQLite persistence for execution snapshots and completion intents.
 
+pub(crate) mod capacity;
 mod completion;
 pub(crate) mod dispatch;
 pub(crate) mod evidence;

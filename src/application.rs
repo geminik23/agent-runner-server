@@ -108,6 +108,13 @@ impl RetentionConfig {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ServicePolicies {
+    pub retention: Option<RetentionConfig>,
+    pub inputs: Option<crate::storage::inputs::InputPolicy>,
+    pub capacity: crate::storage::capacity::CapacityPolicy,
+}
+
 /// Binds an approved profile to a backend and its native state realm.
 #[derive(Clone)]
 pub struct BackendProfile {
@@ -312,7 +319,7 @@ impl Shared {
             return Ok(json!({
                 "queued":queued,"workers_busy":busy,"max_workers":self.limits.max_workers,
                 "max_outstanding":self.limits.max_outstanding,"workers_full":busy>=self.limits.max_workers,
-                "saturated":saturated
+                "saturated":saturated,"queue_timeout_ms":store.capacity.queue_timeout_ms
             }));
         }
         let checks = self
@@ -334,6 +341,11 @@ impl Shared {
             );
         }
         let quarantine = store.quarantine_summary()?;
+        let groups = if view == OperatorView::Profiles && !store.capacity.groups.is_empty() {
+            store.group_usage()?
+        } else {
+            HashMap::new()
+        };
         let mut profiles: Vec<_> = self.profiles.values().collect();
         profiles.sort_by_key(|p| &p.profile_id);
         let mut items = Vec::new();
@@ -358,6 +370,16 @@ impl Shared {
             }
             let mut item = json!({"profile_id":id,"realm_restricted":realm,"workspace_id_held":workspace,"has_quarantined_run":origin});
             if view == OperatorView::Profiles {
+                if let Some(group) = store.capacity.profiles.get(id) {
+                    let limit = store.capacity.groups[group];
+                    let usage = groups.get(group);
+                    let held = usage.map_or(0, |u| u.held);
+                    item["capacity"] = json!({
+                        "max_concurrent":limit, "held":held, "full":held>=limit,
+                        "queued":usage.map_or(0, |u| u.queued),
+                        "quarantined":usage.map_or(0, |u| u.quarantined)
+                    });
+                }
                 let last = checks.get(id);
                 let current = last.filter(|c| c.fresh());
                 item["checked_ms"] = json!(last.and_then(|v| v.wall_ms));
@@ -449,7 +471,10 @@ impl RunService {
             profiles,
             limits,
             delivery,
-            (retention, None),
+            ServicePolicies {
+                retention,
+                ..Default::default()
+            },
             workspaces,
         )
         .await
@@ -461,13 +486,14 @@ impl RunService {
         profiles: Vec<BackendProfile>,
         limits: RunLimits,
         delivery: Option<crate::delivery::DeliveryConfig>,
-        policies: (
-            Option<RetentionConfig>,
-            Option<crate::storage::inputs::InputPolicy>,
-        ),
+        policies: ServicePolicies,
         workspaces: Option<WorkspaceConfig>,
     ) -> Result<Self, ServiceError> {
-        let (retention, inputs) = policies;
+        let ServicePolicies {
+            retention,
+            inputs,
+            capacity,
+        } = policies;
         limits.validate()?;
         let workspaces = workspaces
             .map(|config| WorkspaceRegistry::prepare(config, Path::new(".")))
@@ -525,8 +551,9 @@ impl RunService {
         let registry = workspaces.clone();
         let (store, guard, workspace_guard) = tokio::task::spawn_blocking(move || {
             let (mut store, guard, workspace) =
-                open_owned_store(&path, registry.as_deref(), &states)?;
+                open_owned_store(&path, registry.as_deref(), &states, Some(&capacity))?;
             store.configure_inputs(inputs)?;
+            store.configure_capacity(capacity)?;
             Ok::<_, ServiceError>((store, guard, workspace))
         })
         .await
@@ -872,6 +899,7 @@ impl RunHandle {
                                     resume_native_id: approved
                                         .resume_native_id()
                                         .map(str::to_owned),
+                                    admitted_ms: now,
                                     deadline_ms,
                                     retention_ms,
                                     max_outstanding: limits.max_outstanding,
@@ -1620,6 +1648,7 @@ pub(crate) fn open_owned_store(
     path: &Path,
     registry: Option<&WorkspaceRegistry>,
     states: &[(String, PathBuf, PathBuf)],
+    capacity: Option<&crate::storage::capacity::CapacityPolicy>,
 ) -> Result<(SqliteStore, File, Option<WorkspaceOwnership>), ServiceError> {
     if let Some(registry) = registry
         && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -1628,6 +1657,9 @@ pub(crate) fn open_owned_store(
     }
     let (guard, canonical) = lock_database(path)?;
     let readonly = SqliteStore::open_read_only(&canonical)?;
+    if let Some(policy) = capacity {
+        readonly.verify_capacity(policy)?;
+    }
     let mut owner = if let Some(registry) = registry {
         let owner = registry.acquire_owner(&canonical, states, &readonly)?;
         owner.verify(&readonly)?;

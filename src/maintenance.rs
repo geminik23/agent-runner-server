@@ -109,7 +109,9 @@ impl Maintenance {
             .map(|config| WorkspaceRegistry::prepare(config, Path::new(".")))
             .transpose()?;
         let states = owned_states(profiles)?;
-        let (mut store, guard, owner) = open_owned_store(database, registry.as_ref(), &states)?;
+        // Maintenance never claims jobs. It must remain available to settle a retired group.
+        let (mut store, guard, owner) =
+            open_owned_store(database, registry.as_ref(), &states, None)?;
         store.service_recover(ServiceClock::Wall)?;
         Ok(Self {
             store,

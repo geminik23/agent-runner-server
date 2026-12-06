@@ -24,7 +24,7 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 - Prompts, skills and results are stored in SQLite in plaintext. Protect the database and its backups; model usage costs and data transmission follow the CLI/provider configuration.
 - Real MCP host integrations have not been validated. Webhook and Notion connectors are synthetic-test-only, not production integrations.
 
-**Database compatibility:** This build initializes an empty database with [one initial schema](migrations/0001_initial.sql) (`application_id=0x41525331`, `user_version=1`). It rejects the previous development databases (including the old v1) rather than migrating or resetting them. An existing database must match both identifiers and the stored application DDL. The schema may still change before release; a version number alone is not a compatibility guarantee.
+**Database compatibility:** This build initializes an empty database with [one initial schema](migrations/0001_initial.sql) (`application_id=0x41525331`, `user_version=1`). It rejects the previous development databases (including the old v1) rather than migrating or resetting them. An existing database must match both identifiers and the stored application DDL. The resource group and queue deadline fields changed this pre-release schema. Earlier development databases are incompatible even if they also report version 1. There is no automatic migration or reset.
 
 For a fresh setup, use a separate database, ownership directory and independently provisioned CLI state. Do not change SQLite headers or remove ownership records to force a reset. Preserve the original database, workspace and native-state ownership records, journals and any request digest key together. Use the matching earlier build for older data; rolling back only the database can lose launch history.
 
@@ -152,6 +152,29 @@ Things to know:
 - Before a resume, the server checks that the native session still exists and rejects a missing one with `native_session_missing`. Using or deleting server-managed sessions from another terminal or tool is not coordinated and is unsupported.
 - OpenCode runs a private server per run (`--standalone`) with a dedicated configuration directory. The profile disables project and personal CLI configuration, but OpenCode still reads `~/.agents` if it exists; keep that folder off the account that runs the daemon.
 
+## Optional execution limits
+
+`run.max_workers` limits active workers. `run.max_outstanding` limits active plus queued requests. To limit a particular resource across clients, add a top-level group and set `resource_group` on each participating profile. This is a configuration **excerpt** to merge into existing settings, not a complete configuration:
+
+```json
+{
+  "run": {"max_workers": 4, "max_outstanding": 16, "queue_timeout_ms": 30000, "run_timeout_ms": 600000},
+  "resource_groups": [{"id": "shared-cli", "max_concurrent": 2}],
+  "profiles": [
+    {"profile_id": "analysis", "resource_group": "shared-cli"},
+    {"profile_id": "review", "resource_group": "shared-cli"}
+  ]
+}
+```
+
+Here `analysis` and `review` can hold at most **two slots combined**, not two each. Use a one-profile group for an individual cap. A profile can belong to at most one group. Group IDs must be unique, use ASCII letters, digits, `_` or `-`, and fit both 128 bytes and `access.max_identifier_bytes`. Limits must be positive integers. Omit either option to disable it; do not use `null`. Clients cannot override these settings in REST or MCP requests.
+
+A full group does not by itself reject admission or occupy a waiting worker. Eligible work in another group can proceed subject to global limits, session protection and workspace ordering. This is neither a guaranteed share nor a provider rate limit. Group occupancy starts at claim, includes preparation and cleanup, and persists across restart if cleanup is uncertain. A session-only restriction after settled cleanup does not hold a slot.
+
+`run.queue_timeout_ms` limits only the time until the first worker claim. It is independent of groups and never extends `run_timeout_ms`. For example, a claim after 20 seconds leaves at most 580 seconds of the overall deadline, not a fresh 600 seconds. Expiry before claim produces `timed_out` with `phase: queue` and `dispatch: proven_unstarted`. Replay returns the same receipt. Recovery never grants a fresh queue deadline, even if a previously claimed job returns to the queue before launch.
+
+Before changing or removing group assignments, drain affected work and resolve uncertain cleanup using [offline maintenance](#failures-cancellation-and-quarantine). A changed binding for a queued, active or cleanup-uncertain run prevents startup. Restore the prior mapping to drain the queue; do not edit the database. Lowering a limit does not terminate existing work. New claims wait until occupancy is below the new limit.
+
 ## Check a local configuration
 
 Run `doctor` as the daemon's OS user, with the same environment and trusted configuration. It does not bind the listener, claim workspace ownership or create a session. Only `--storage` opens the run database.
@@ -187,6 +210,8 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 | `cli_version_unpinned` | The probe accepted a version without establishing compatibility |
 | `unsupported_workspace_configuration` | Forbidden entries or inaccessible ancestors in the selected workspace tree |
 | `database_incompatible` / `input_policy_unverified` | Database lineage, stored schema, digest key and normalization version |
+| `invalid_resource_group` / `unknown_resource_group` / `invalid_queue_timeout` | Group IDs and references, positive limits and deadline range |
+| `capacity_binding_mismatch` | `--storage` could not confirm the persisted assignments against the configuration. Restore the original mapping and check outstanding work. |
 | `owner_mismatch` / `owner_missing` | Database and native state paths, devices and inodes; preserve the original installation |
 | `database_sidecar_unverified` / `checkpoint_unverified` / `journal_pending` | A stopped, consistent snapshot cannot be established; use the matching build and recovery procedure |
 
@@ -315,9 +340,11 @@ Grant `operations_read` explicitly to a trusted operator. These authenticated GE
 |---|---|
 | `/health/live` | Listener responds; not a backend check |
 | `/health/ready` | Shared service status and `accepting_runs`. A fresh failed preflight degrades status without blocking other profiles. Saturation is separate. Check the body, not just HTTP success. |
-| `/v1/operations/status` | Queued and claimed work, worker and outstanding limits, `workers_full` and `saturated` |
+| `/v1/operations/status` | Queued and claimed work, worker and outstanding limits, `workers_full`, `saturated` and configured `queue_timeout_ms` (null if omitted) |
 | `/v1/operations/profiles` | Last preflight per profile, wall-clock `checked_ms`, reason, realm and workspace restrictions. Unchecked or stale (60 seconds) is `unknown`. A pass does not verify model access. |
 | `/v1/operations/quarantine` | Counts by primary restriction and affected profiles. A held workspace ID is not an exhaustive check of overlapping directories. Release remains offline. |
+
+Grouped entries in `/v1/operations/profiles` include `capacity` with `max_concurrent`, `held`, `queued`, `quarantined` and `full`. These are group totals repeated for each member, not per-profile counts. Do not sum them. `quarantined` is part of `held`. Group saturation is independent of global admission saturation and preflight health.
 
 Profile lists are bounded to 128 and the response budget; check `omitted`. Diagnostics do not guarantee admission or predict whether a specific session can resume.
 

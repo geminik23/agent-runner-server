@@ -79,6 +79,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), StorageError> {
 
 /// Owns a synchronous SQLite connection; async callers must avoid blocking their runtime.
 pub struct SqliteStore {
+    pub(crate) capacity: super::capacity::CapacityPolicy,
     pub(super) input_policy: Option<super::inputs::InputPolicy>,
     pub(super) connection: Connection,
 }
@@ -138,6 +139,7 @@ impl SqliteStore {
         })?;
         Ok(Self {
             connection,
+            capacity: Default::default(),
             input_policy: None,
         })
     }
@@ -151,6 +153,7 @@ impl SqliteStore {
         tx.commit()?;
         Ok(Self {
             connection,
+            capacity: Default::default(),
             input_policy: None,
         })
     }
@@ -164,9 +167,11 @@ impl SqliteStore {
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         initialize_schema(&mut connection)?;
-        connection.execute_batch("CREATE TEMP TABLE attempt_clock (attempt TEXT PRIMARY KEY, admitted INTEGER NOT NULL, claimed INTEGER) WITHOUT ROWID")?;
+        connection.execute_batch("CREATE TEMP TABLE attempt_clock(attempt TEXT PRIMARY KEY, admitted INTEGER NOT NULL, claimed INTEGER) WITHOUT ROWID;
+            CREATE TEMP TABLE group_limits(id TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL CHECK(max_concurrent > 0)) WITHOUT ROWID;")?;
         Ok(Self {
             connection,
+            capacity: Default::default(),
             input_policy: None,
         })
     }

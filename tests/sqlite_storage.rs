@@ -351,6 +351,8 @@ fn initial_schema_rejects_drift_even_with_the_current_header() {
     let temp = tempdir().unwrap();
     for (index,change) in [
         "DROP TABLE input_retention",
+        "DROP VIEW capacity_reservations",
+        "DROP INDEX sessions_reserved_run",
         "DROP INDEX one_terminal_event_per_run; CREATE INDEX one_terminal_event_per_run ON events(owner_id,client_id,run_id)",
         "ALTER TABLE results DROP COLUMN evidence",
         "DROP TRIGGER attempt_prompt_snapshots_immutable",

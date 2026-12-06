@@ -282,6 +282,9 @@ pub async fn inspect_with_storage(
             store
                 .configure_inputs(common.inputs)
                 .map_err(|_| "input_policy_unverified")?;
+            store
+                .verify_capacity(&common.capacity)
+                .map_err(|_| "capacity_binding_mismatch")?;
             if let Some(config) = common.workspaces {
                 if backends.len() != selected_count {
                     return Err("owner_unverified");
@@ -303,7 +306,10 @@ pub async fn inspect_with_storage(
             Ok(()) => report.record("storage", None, "ok", None),
             Err(reason) => {
                 let status = match reason {
-                    "database_incompatible" | "owner_mismatch" | "journal_mismatch" => "failed",
+                    "database_incompatible"
+                    | "owner_mismatch"
+                    | "journal_mismatch"
+                    | "capacity_binding_mismatch" => "failed",
                     _ => "unknown",
                 };
                 report.record("storage", None, status, Some(reason));

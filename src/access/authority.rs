@@ -664,7 +664,7 @@ pub(crate) fn validate_resource_id(value: &str, limits: &AccessLimits) -> Result
     }
 }
 
-fn valid_identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value

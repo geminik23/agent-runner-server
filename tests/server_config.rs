@@ -367,6 +367,66 @@ fn trusted_configuration_rejects_invalid_limits_unknown_fields_and_public_bindin
 }
 
 #[test]
+fn capacity_configuration_validates_limits_bindings_and_omission() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    secret(&root.join("secret"));
+    let file = root.join("config.json");
+    let check = |config: &Value, valid| {
+        write_config(&file, config);
+        assert_eq!(PreparedServer::load(&file).is_ok(), valid);
+        check_report(root, &["--json"], valid)
+    };
+    let mut base = settings(48001);
+    check(&base, true);
+    base["run"]["queue_timeout_ms"] = json!(500);
+    check(&base, true);
+    for bad in [
+        json!(0),
+        json!(-1),
+        json!(null),
+        json!(i64::MAX),
+        json!(u64::MAX),
+    ] {
+        let mut c = base.clone();
+        c["run"]["queue_timeout_ms"] = bad;
+        check(&c, false);
+    }
+    base["profiles"][0]["resource_group"] = json!("pool");
+    assert_eq!(
+        check(&base, false)["checks"][0]["reason"],
+        "unknown_resource_group"
+    );
+    base["resource_groups"] = json!([{"id":"pool","max_concurrent":4}]);
+    check(&base, true);
+    base["run"]
+        .as_object_mut()
+        .unwrap()
+        .remove("queue_timeout_ms");
+    check(&base, true);
+    for bad in [json!(0), json!(-1), json!(null), json!(u64::MAX)] {
+        let mut c = base.clone();
+        c["resource_groups"][0]["max_concurrent"] = bad;
+        check(&c, false);
+    }
+    for id in ["", "bad id", "PRIVATE/path", &"a".repeat(129)] {
+        let mut c = base.clone();
+        c["resource_groups"][0]["id"] = json!(id);
+        assert_eq!(
+            check(&c, false)["checks"][0]["reason"],
+            "invalid_resource_group"
+        );
+    }
+    let duplicate = base["resource_groups"][0].clone();
+    base["resource_groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    check(&base, false);
+    assert!(!root.join("runs.sqlite").exists());
+}
+
+#[test]
 fn delivery_configuration_accepts_only_explicit_loopback_test_destinations() {
     let temp = tempdir().unwrap();
     let config = temp.path().join("config.json");
@@ -787,6 +847,9 @@ async fn quarantine_commands_release_a_session_left_by_a_crashed_daemon() {
     drop(listener);
     let mut value = settings(port);
     value["profiles"][0]["scenario"] = json!("delayed-success");
+    let removed = value.clone();
+    value["resource_groups"] = json!([{"id":"pool","max_concurrent":1}]);
+    value["profiles"][0]["resource_group"] = json!("pool");
     write_config(&config, &value);
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -850,10 +913,22 @@ async fn quarantine_commands_release_a_session_left_by_a_crashed_daemon() {
     child.0.kill().unwrap();
     child.0.wait().unwrap();
 
+    write_config(&config, &removed);
+    let check = check_report(temp.path(), &["--storage", "--json"], false);
+    assert_eq!(check["checks"][4]["reason"], "capacity_binding_mismatch");
+    assert!(
+        PreparedServer::load(&config)
+            .unwrap()
+            .start()
+            .await
+            .is_err()
+    );
     let listed = quarantine(&config, &["list"]);
     assert!(listed.status.success());
     let text = String::from_utf8_lossy(&listed.stdout);
     assert!(text.contains(&run) && text.contains("interrupted") && text.contains("bound_session"));
+    let check = check_report(temp.path(), &["--storage", "--json"], false);
+    assert_eq!(check["checks"][4]["reason"], "capacity_binding_mismatch");
     let unconfirmed = quarantine(&config, &["release", &run]);
     assert!(!unconfirmed.status.success());
     let unknown = quarantine(
@@ -868,6 +943,7 @@ async fn quarantine_commands_release_a_session_left_by_a_crashed_daemon() {
         String::from_utf8_lossy(&released.stderr)
     );
     assert!(String::from_utf8_lossy(&released.stdout).contains("can be resumed"));
+    check_report(temp.path(), &["--storage", "--json"], true);
     let empty = quarantine(&config, &["list"]);
     assert!(String::from_utf8_lossy(&empty.stdout).contains("no quarantined runs"));
 
