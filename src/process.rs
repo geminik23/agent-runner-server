@@ -6,7 +6,7 @@ mod identity;
 pub(crate) use identity::diagnose_supervision;
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) async fn diagnose_supervision() -> Result<(), &'static str> {
+pub(crate) async fn diagnose_supervision() -> Result<Option<&'static str>, &'static str> {
     Err("unsupported_platform")
 }
 
@@ -850,6 +850,25 @@ async fn supervise(
         } else if !matches!(input, InputCompletion::Complete) {
             reason = StopReason::InputFailure;
         }
+    }
+    // A reaped leader and EOF do not imply that a delegated leaf is empty.
+    if !group.remove_empty() {
+        if !signals.force_attempted || signals.force_error.is_some() {
+            return Err(ProcessError::StartedUnsettled {
+                pid,
+                kind: io::ErrorKind::Other,
+            });
+        }
+        timeout(limits.kill_grace, async {
+            while !group.remove_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| ProcessError::StartedUnsettled {
+            pid,
+            kind: io::ErrorKind::TimedOut,
+        })?;
     }
     if exit.is_some() && (!signals.force_attempted || signals.force_error.is_none()) {
         group.disarm();

@@ -17,7 +17,7 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 ## Requirements and current limits
 
 - Building from source requires Rust 1.89 or later (edition 2024) and a C compiler for bundled SQLite. Use `--locked` for the tested dependency set.
-- CLI backends currently require Linux with `pidfd_open`, `waitid(P_PIDFD)` and `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9 or a backport). The host security policy must allow these operations. A running daemon or a successful dummy run does not establish CLI compatibility: the supervisor checks group signaling before allowing execution, including version probes.
+- CLI backends require Linux with `pidfd_open`, `waitid(P_PIDFD)` and `pidfd_send_signal`. The default requires `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9 or a backport). On a dedicated host without that flag, see [delegated cgroup v2](#delegated-cgroup-v2). A running daemon or a successful dummy run does not establish CLI compatibility.
 - The validated CLI examples target WSL2 x86_64. [claude-linux.json](examples/cli-profiles/claude-linux.json) is a starting point for other x86_64 Linux hosts, not a validated deployment. It keeps the Claude version pin and tool restrictions but drops the WSL2 release-name check. Register it under a separate profile ID and revision. Changing the profile or relaxing the CLI version check cannot supply a missing kernel feature.
 - The CLI must already be authenticated; the server does not log in for you. Shipped CLI profiles are restricted to read-only analysis, not code modification.
 - The server listens on loopback only and authenticates trusted clients with locally provisioned bearer secrets. Remote access and OAuth are not supported. CLIs run as the daemon's OS user; workspace reservations are not an OS sandbox or isolation between untrusted users.
@@ -207,7 +207,10 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 |---|---|
 | `invalid_json:line:column` or `invalid_field:line:column` | JSON syntax, duplicate keys, or a field that does not match the configuration schema |
 | `group_flag_rejected` | The basic signal check passed but the group flag returned `EINVAL`. Check kernel support and host policy; the runner does not fall back to numeric group IDs. |
-| `helper_probe_failed` in run evidence | Run `doctor --profile <id> --probe --json` as the service user. Check `supervision` first: a rejected group flag prevents even the helper version check, regardless of CLI login or version policy. |
+| `delegated_cgroup_v2` (ok) | The diagnostic child joined a private cgroup and the supervisor removed it without executing the target. Check `versions` separately. |
+| `cgroup_unavailable` / `cgroup_join_failed` | Check delegation, the unified mount, membership permissions and `cgroup.kill` in the service context. |
+| `cgroup_policy_unknown` | A syscall filter or an unreadable policy prevents distinguishing a rejected flag from a policy restriction. Use an approved host; do not relax security policy. |
+| `helper_probe_failed` in run evidence | Run `doctor --profile <id> --probe --json` in the service context. A failed supervision check blocks even the helper version check. |
 | `pidfd_signal_denied` or `group_signal_denied` | Host permissions or syscall policy, not necessarily a kernel version issue |
 | `helper_version_mismatch` or `cli_version_mismatch` | Installed binaries versus the server build and the profile's pinned CLI output |
 | `cli_version_unpinned` | The probe accepted a version without establishing compatibility |
@@ -353,7 +356,24 @@ Profile lists are bounded to 128 and the response budget; check `omitted`. Diagn
 
 Linux host examples: [user service](examples/agent-runner-user.service) for an existing login, or [system service](examples/agent-runner.service) for a dedicated unprivileged account. Adapt the executable, config, HOME, PATH, state and working directories first. Provision the matching helper and login as that account, restrict credentials and SQLite to it, and run `doctor` in the same environment. Do not run two instances over one database or native state. Stop before changing credentials, CLI versions or ownership; update profile revisions and check again before restart.
 
-`KillMode=mixed` initially signals the daemon, allowing it to coordinate helper cleanup. Set `TimeoutStopSec` above the configured shutdown and cleanup budgets with margin. A forced cgroup kill can interrupt cleanup; inspect quarantine after restart. Verify both units with `systemd-analyze verify` (use `--user` for the user unit) and exercise stop, restart and forced termination on the target host before deployment. The examples are not validated deployments. In isolated x86_64 VMs using a synthetic CLI and a dedicated system service, Linux 5.15.0-191-generic rejected group signaling before the CLI ran, while 6.12.107+deb13-cloud-amd64 allowed it. Both accepted dummy runs. These checks do not establish provider compatibility or support for every kernel in either series.
+`KillMode=mixed` initially signals the daemon, allowing it to coordinate helper cleanup. Set `TimeoutStopSec` above the configured shutdown and cleanup budgets with margin. A forced cgroup kill can interrupt cleanup; inspect quarantine after restart. Verify both units with `systemd-analyze verify` (use `--user` for the user unit) and exercise stop, restart and forced termination on the target host before deployment. The examples are not turnkey deployments.
+
+### Delegated cgroup v2
+
+For an older Linux host, first confirm that the group flag is unsupported, not blocked by policy. Use a dedicated unprivileged service with a private delegated subtree on the unified `/sys/fs/cgroup` mount and a service manager that cleans the entire unit on daemon death. For the [system service example](examples/agent-runner.service), add this optional drop-in, adapting paths to your installation:
+
+```ini
+[Service]
+Delegate=yes
+Environment=AGENT_RUNNER_CGROUP_V2=1
+ExecStartPre=/usr/local/bin/agent-runner-server --config /etc/agent-runner/config.json doctor --probe --json
+```
+
+`ExecStartPre` is an optional installation check. It runs configured version probes and a failure blocks startup of the whole unit. Running `doctor` from a login shell, even as the same user, does not test the unit's delegation. Do not grant root privileges or delegate a shared hierarchy. Use trusted agents only: this coordinates cleanup, not isolation from code that can modify cgroup membership.
+
+Native group signaling still takes precedence. Only an explicit opt-in, a successful basic signal check and `EINVAL` for the group flag allow the alternate path. It requires an unfiltered supervisor, a writable non-root subtree and functional `cgroup.kill`. Permission failures and lost identity never select this path. Each supervised process, including probes, joins its own temporary child cgroup before execution. Graceful delivery to current members is best effort; escalation targets the whole leaf. An empty leaf is not proof of a reusable session. Inspect quarantine after crashes.
+
+Isolated x86_64 system services ran synthetic CLI fixtures on `5.15.0-191-generic` with delegation and on `6.12.107+deb13-cloud-amd64` using native signaling. Without opt-in the former rejected the group flag. This does not establish provider compatibility or support for every kernel in either series.
 
 ## Optional input retention
 

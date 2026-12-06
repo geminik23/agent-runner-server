@@ -28,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::ProcessError;
 
+mod cgroup;
+const JOIN: u8 = 0x72;
 const CHALLENGE: u8 = 0x71;
 const GO: u8 = 0x36;
 const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
@@ -39,6 +41,7 @@ static REAPER: Mutex<Option<std_mpsc::SyncSender<ReapJob>>> = Mutex::new(None);
 
 struct ReapJob {
     fd: OwnedFd,
+    leaf: Option<cgroup::Leaf>,
     _permit: SemaphorePermit<'static>,
 }
 
@@ -80,7 +83,12 @@ fn reap_loop(receiver: std_mpsc::Receiver<ReapJob>) {
         }
         let mut index = 0;
         while index < active.len() {
-            if reap_ready(&active[index].fd) {
+            if reap_ready(&active[index].fd)
+                && active[index]
+                    .leaf
+                    .as_mut()
+                    .is_none_or(cgroup::Leaf::remove_empty)
+            {
                 active.swap_remove(index);
             } else {
                 index += 1;
@@ -108,8 +116,8 @@ impl Drop for CancelQueued {
 
 pub(super) struct OwnedGroup {
     fd: Option<OwnedFd>,
-    #[cfg(test)]
     pid: u32,
+    leaf: Option<cgroup::Leaf>,
     cleanup_permit: Option<SemaphorePermit<'static>>,
     armed: bool,
 }
@@ -132,8 +140,8 @@ impl OwnedGroup {
         }
         Ok(Self {
             fd: Some(fd),
-            #[cfg(test)]
             pid: pid.as_raw_pid() as u32,
+            leaf: None,
             cleanup_permit: None,
             armed: false,
         })
@@ -159,11 +167,17 @@ impl OwnedGroup {
     }
 
     fn probe(&self) -> Result<(), io::ErrorKind> {
+        if let Some(leaf) = &self.leaf {
+            return leaf.verify(self.pid).map_err(|e| e.kind());
+        }
         self.send_raw(0, PIDFD_SIGNAL_PROCESS_GROUP)
             .map_err(|e| e.kind())
     }
 
     pub(super) fn signal(&self, signal: Signal) -> Result<(), io::ErrorKind> {
+        if let Some(leaf) = &self.leaf {
+            return leaf.signal(signal).map_err(|e| e.kind());
+        }
         match self.send_raw(signal.as_raw(), PIDFD_SIGNAL_PROCESS_GROUP) {
             Ok(()) => Ok(()),
             Err(group_error) => {
@@ -182,6 +196,10 @@ impl OwnedGroup {
             .unwrap_or(false)
     }
 
+    pub(super) fn remove_empty(&mut self) -> bool {
+        self.leaf.as_mut().is_none_or(cgroup::Leaf::remove_empty)
+    }
+
     pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -194,6 +212,7 @@ impl Drop for OwnedGroup {
             if let (Some(fd), Some(permit)) = (self.fd.take(), self.cleanup_permit.take()) {
                 let job = ReapJob {
                     fd,
+                    leaf: self.leaf.take(),
                     _permit: permit,
                 };
                 if let Ok(sender) = reaper() {
@@ -255,15 +274,19 @@ fn child_write(fd: libc::c_int, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn child_read(fd: libc::c_int, expected: u8) -> io::Result<()> {
+    if child_byte(fd)? == expected {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::EINVAL))
+    }
+}
+
+fn child_byte(fd: libc::c_int) -> io::Result<u8> {
     let mut byte = 0_u8;
     // SAFETY: byte is a valid one-byte output buffer and fd is inherited by the child.
     let count = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
     if count == 1 {
-        if byte == expected {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(libc::EINVAL))
-        }
+        Ok(byte)
     } else if count == 0 {
         Err(io::Error::from_raw_os_error(libc::EPIPE))
     } else {
@@ -401,7 +424,7 @@ struct LaunchPolicy<'a> {
     probe: fn(&OwnedGroup) -> Result<(), io::ErrorKind>,
     spawn: fn(&mut Command) -> io::Result<Child>,
     // A diagnostic handshake must never release the child to exec.
-    diagnosis: Option<&'a mut Result<(), &'static str>>,
+    diagnosis: Option<&'a mut Result<Option<&'static str>, &'static str>>,
 }
 
 fn check_signals(mut send: impl FnMut(libc::c_uint) -> io::Result<()>) -> Result<(), &'static str> {
@@ -420,8 +443,20 @@ fn check_signals(mut send: impl FnMut(libc::c_uint) -> io::Result<()>) -> Result
     Ok(())
 }
 
+// Only a rejected group flag, never a failed basic check or policy denial, can select a leaf.
+fn select_leaf<T>(
+    probe: Result<(), &'static str>,
+    create: impl FnOnce() -> Result<T, &'static str>,
+) -> Result<Option<T>, &'static str> {
+    match probe {
+        Ok(()) => Ok(None),
+        Err("group_flag_rejected") => create().map(Some),
+        Err(reason) => Err(reason),
+    }
+}
+
 /// Use a verified, pre-exec group leader, not the operator's terminal process group.
-pub(crate) async fn diagnose_supervision() -> Result<(), &'static str> {
+pub(crate) async fn diagnose_supervision() -> Result<Option<&'static str>, &'static str> {
     let mut command = Command::new("/proc/self/exe");
     command
         .env_clear()
@@ -504,6 +539,8 @@ async fn spawn_checked(
         permit = CLEANUP_SLOTS.acquire() => permit.map_err(|_|ProcessError::SupervisorFailed)?,
     };
     let secret = nonce()?;
+    let candidate = cgroup::candidate();
+    let procs = candidate.as_deref().map(cgroup::procs);
     let (parent, peer) = StdUnixStream::pair().map_err(|e| ProcessError::Setup(e.kind()))?;
     let parent = outside_stdio(parent)?;
     let peer = outside_stdio(peer)?;
@@ -544,7 +581,11 @@ async fn spawn_checked(
             let pid = libc::getpid().to_ne_bytes();
             child_write(child_fd, &pid)?;
             child_write(child_fd, &secret)?;
-            child_read(child_fd, CHALLENGE)?;
+            match (child_byte(child_fd)?, &procs) {
+                (CHALLENGE, _) => (),
+                (JOIN, Some(path)) => cgroup::join(path)?,
+                _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            }
             child_write(child_fd, &secret)?;
             child_read(child_fd, GO)
         });
@@ -611,6 +652,32 @@ async fn spawn_checked(
         }
     };
     group.cleanup_permit = Some(cleanup_permit);
+    let mut challenge = CHALLENGE;
+    if let Some(path) = candidate {
+        match select_leaf(check_signals(|flags| group.send_raw(0, flags)), || {
+            if !cgroup::unfiltered() {
+                return Err("cgroup_policy_unknown");
+            }
+            cgroup::Leaf::create(path).map_err(|_| "cgroup_unavailable")
+        }) {
+            Ok(None) => (),
+            Ok(Some(leaf)) => {
+                group.leaf = Some(leaf);
+                // Cancellation during migration must transfer the leaf and permit together.
+                group.armed = true;
+                challenge = JOIN;
+            }
+            Err(reason) => {
+                if let Some(result) = policy.diagnosis {
+                    *result = Err(reason);
+                }
+                abandon(&parent, &actor, task);
+                return Err(ProcessError::IdentityUnavailable(
+                    io::ErrorKind::PermissionDenied,
+                ));
+            }
+        }
+    }
     let mut ack = [0_u8; 32];
     let verified = tokio::select! {
         biased;
@@ -622,9 +689,14 @@ async fn spawn_checked(
             Ok(Ok(child)) => return Err(ProcessError::StartedUnsettled{pid:child.id().unwrap_or(0),kind:io::ErrorKind::InvalidData}),
             Err(_) => return Err(ProcessError::SupervisorFailed),
         },
-        result = async {send(&actor,&[CHALLENGE]).await?; receive(&actor,&mut ack).await} => result.map_err(|e|ProcessError::Setup(e.kind())),
+        result = async {send(&actor,&[challenge]).await?; receive(&actor,&mut ack).await} => result.map_err(|e|ProcessError::Setup(e.kind())),
     };
     if let Err(error) = verified {
+        if group.leaf.is_some()
+            && let Some(result) = policy.diagnosis
+        {
+            *result = Err("cgroup_join_failed");
+        }
         abandon(&parent, &actor, task);
         return Err(error);
     }
@@ -635,11 +707,21 @@ async fn spawn_checked(
         ));
     }
     if let Some(result) = policy.diagnosis {
-        let checks = check_signals(|flags| group.send_raw(0, flags));
+        let checks = if group.leaf.is_some() {
+            group
+                .probe()
+                .map(|_| Some("delegated_cgroup_v2"))
+                .map_err(|_| "cgroup_join_failed")
+        } else {
+            check_signals(|flags| group.send_raw(0, flags)).map(|_| None)
+        };
         // EOF makes pre_exec return EPIPE. Command::spawn reaps that child before returning the error.
         let _ = parent.shutdown(Shutdown::Write);
         *result = match tokio::time::timeout(cleanup_grace, &mut task).await {
-            Ok(Ok(Err(e))) if e.raw_os_error() == Some(libc::EPIPE) => checks,
+            Ok(Ok(Err(e))) if e.raw_os_error() == Some(libc::EPIPE) && group.remove_empty() => {
+                group.disarm();
+                checks
+            }
             _ => Err("probe_cleanup_unknown"),
         };
         return Err(ProcessError::CancelledBeforeSpawn);
@@ -684,7 +766,7 @@ async fn spawn_checked(
         Ok(Ok(child)) => child,
         Ok(Err(error)) => {
             let _ = group.signal(Signal::KILL);
-            if group.reap_after_force(cleanup_grace).await {
+            if group.reap_after_force(cleanup_grace).await && group.remove_empty() {
                 group.disarm();
             }
             return Err(ProcessError::StartedUnsettled {
@@ -736,6 +818,43 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(30));
             }
         }
+    }
+
+    #[test]
+    fn delegated_mode_never_retries_denials_or_overrides_native_support() {
+        let check = |basic: i32, group: i32| {
+            super::check_signals(|flags| {
+                let errno = if flags == 0 { basic } else { group };
+                if errno == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(errno))
+                }
+            })
+        };
+        let forbidden = || -> Result<(), &'static str> { panic!("unexpected delegation") };
+        assert_eq!(super::select_leaf(check(0, 0), forbidden), Ok(None));
+        for (basic, group) in [
+            (libc::EINVAL, 0),
+            (libc::EPERM, 0),
+            (0, libc::EPERM),
+            (0, libc::EACCES),
+            (0, libc::ESRCH),
+            (0, libc::EIO),
+        ] {
+            let error = check(basic, group).unwrap_err();
+            assert_eq!(super::select_leaf(Err(error), forbidden), Err(error));
+        }
+        assert_eq!(
+            super::select_leaf(check(0, libc::EINVAL), || Ok(())),
+            Ok(Some(()))
+        );
+        assert_eq!(
+            super::select_leaf(check(0, libc::EINVAL), || Err::<(), _>(
+                "cgroup_unavailable"
+            )),
+            Err("cgroup_unavailable")
+        );
     }
 
     #[test]
@@ -849,7 +968,7 @@ mod tests {
     async fn diagnostic_handshake_never_releases_the_target() {
         let result = super::diagnose_supervision().await;
         assert!(
-            matches!(result, Ok(()) | Err("group_flag_rejected")),
+            matches!(result, Ok(_) | Err("group_flag_rejected")),
             "{result:?}"
         );
     }

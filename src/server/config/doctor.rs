@@ -187,13 +187,15 @@ pub async fn inspect_with_storage(
     }
     let supervision = if profiles.iter().any(|p| p.cli.is_some()) {
         match crate::process::diagnose_supervision().await {
-            Ok(()) => {
-                report.record("supervision", None, "ok", None);
+            Ok(mode) => {
+                report.record("supervision", None, "ok", mode);
                 true
             }
             Err(reason) => {
                 let status = match reason {
-                    "identity_handshake_failed" | "probe_cleanup_unknown" => "unknown",
+                    "identity_handshake_failed"
+                    | "probe_cleanup_unknown"
+                    | "cgroup_policy_unknown" => "unknown",
                     _ => "failed",
                 };
                 report.record("supervision", None, status, Some(reason));
