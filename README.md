@@ -1,10 +1,8 @@
 # agent-runner-server
 
-`agent-runner-server` is a local server for running agents as durable, asynchronous jobs over REST and MCP Streamable HTTP. Clients submit work, receive a run ID, and retrieve status and results later without managing CLI processes or keeping a connection open.
+`agent-runner-server` runs agents as durable, asynchronous jobs over REST and MCP Streamable HTTP. Clients submit work, receive a run ID, and retrieve status and results later without managing CLI processes or keeping a connection open.
 
-It currently supports already-authenticated Codex, Claude Code, and OpenCode CLIs.
-
-The project began as a server-side use case for the `ai-agents` framework. The current implementation supports coding-agent CLIs first; `ai-agents` integration is not yet implemented.
+The runner launches already-authenticated Codex, Claude Code, and OpenCode CLIs on its own host. That host can be a developer workstation, an on-premises server, or a cloud VM that meets the [runtime requirements](#requirements-and-current-limits). Local execution does not mean offline inference: the CLI may send data to a model provider.
 
 ## What it does
 
@@ -16,15 +14,15 @@ The project began as a server-side use case for the `ai-agents` framework. The c
 
 ## Requirements and current limits
 
-- Building from source requires Rust 1.89 or later (edition 2024) and a C compiler for bundled SQLite. Use `--locked` for the tested dependency set.
+- Building from source requires Rust 1.89 or later (edition 2024) and a C compiler for bundled SQLite. Use `--locked` to build with the versions in `Cargo.lock`.
 - CLI backends require Linux with `pidfd_open`, `waitid(P_PIDFD)` and `pidfd_send_signal`. The default requires `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9 or a backport). On a dedicated host without that flag, see [delegated cgroup v2](#delegated-cgroup-v2). A running daemon or a successful dummy run does not establish CLI compatibility.
-- The validated CLI examples target WSL2 x86_64. [claude-linux.json](examples/cli-profiles/claude-linux.json) is a starting point for other x86_64 Linux hosts, not a validated deployment. It keeps the Claude version pin and tool restrictions but drops the WSL2 release-name check. Register it under a separate profile ID and revision. Changing the profile or relaxing the CLI version check cannot supply a missing kernel feature.
+- The default CLI examples require WSL2 x86_64. On other x86_64 Linux hosts, use [claude-linux.json](examples/cli-profiles/claude-linux.json) as a starting point for Claude Code. It keeps the version pin and tool restrictions without requiring a WSL2 kernel name. Register it under a separate profile ID and revision. Changing a profile cannot supply a missing kernel feature.
 - The CLI must already be authenticated; the server does not log in for you. Shipped CLI profiles are restricted to read-only analysis, not code modification.
-- The server listens on loopback only and authenticates trusted clients with locally provisioned bearer secrets. Remote access and OAuth are not supported. CLIs run as the daemon's OS user; workspace reservations are not an OS sandbox or isolation between untrusted users.
+- The server listens on loopback only and authenticates trusted clients with locally provisioned bearer secrets. On a cloud VM, run the client on that VM too: `127.0.0.1` on your laptop refers to the laptop, not the VM. Remote access and OAuth are not supported. CLIs run as the daemon's OS user; workspace reservations are not an OS sandbox or isolation between untrusted users.
 - Prompts, skills and results are stored in SQLite in plaintext. Protect the database and its backups; model usage costs and data transmission follow the CLI/provider configuration.
-- Real MCP host integrations have not been validated. Webhook and Notion connectors are synthetic-test-only, not production integrations.
+- Verify compatibility with your MCP host before deployment. The Webhook and Notion connectors are for synthetic tests only, not production use.
 
-**Database compatibility:** This build initializes an empty database with [one initial schema](migrations/0001_initial.sql) (`application_id=0x41525331`, `user_version=1`). It rejects the previous development databases (including the old v1) rather than migrating or resetting them. An existing database must match both identifiers and the stored application DDL. The resource group and queue deadline fields changed this pre-release schema. Earlier development databases are incompatible even if they also report version 1. There is no automatic migration or reset.
+**Database compatibility:** The server initializes an empty database with the [initial schema](migrations/0001_initial.sql) (`application_id=0x41525331`, `user_version=1`). An existing database must match both identifiers and the schema definitions. A development database can be incompatible even if it reports version 1. The server rejects incompatible databases without migrating or resetting them.
 
 For a fresh setup, use a separate database, ownership directory and independently provisioned CLI state. Do not change SQLite headers or remove ownership records to force a reset. Preserve the original database, workspace and native-state ownership records, journals and any request digest key together. Use the matching earlier build for older data; rolling back only the database can lose launch history.
 
@@ -40,7 +38,7 @@ To install both binaries from a checkout or an unpacked crate, run `cargo instal
 
 ## Quick start with the dummy backend
 
-The dummy backend returns synthetic results without calling a model or requiring CLI credentials. The commands below use `openssl` and `curl`.
+The dummy backend returns synthetic results without calling a model or requiring CLI credentials. Run both terminals on the same host, in the same directory. The commands below use `openssl` and `curl`.
 
 1. Create a client secret: 32 random bytes encoded as 64 lowercase hex characters, readable only by you.
 
@@ -206,6 +204,7 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 | Reason | What to check |
 |---|---|
 | `invalid_json:line:column` or `invalid_field:line:column` | JSON syntax, duplicate keys, or a field that does not match the configuration schema |
+| `invalid_workspace` | Check workspace paths, directory permissions, the private ownership directory and conflicting or nested mounts, including bind aliases. Do not remove host mounts or ownership records to force startup. |
 | `group_flag_rejected` | The basic signal check passed but the group flag returned `EINVAL`. Check kernel support and host policy; the runner does not fall back to numeric group IDs. |
 | `delegated_cgroup_v2` (ok) | The diagnostic child joined a private cgroup and the supervisor removed it without executing the target. Check `versions` separately. |
 | `cgroup_unavailable` / `cgroup_join_failed` | Check delegation, the unified mount, membership permissions and `cgroup.kill` in the service context. |
@@ -276,7 +275,7 @@ MCP is served at `/mcp` and accepts protocol revisions `2026-07-28`, `2025-11-25
 
 ### Reading execution evidence
 
-Use `runs_evidence` with `run_read` to inspect the outcome without downloading the result. The existing result response still carries the original UTF-8 or base64 bytes. For example, if an executable is replaced before preflight:
+Use `runs_evidence` with `run_read` to inspect the outcome without downloading the result. Use `runs_result` to retrieve the payload as UTF-8 or base64. For example, if an executable is replaced before preflight:
 
 ```json
 {
@@ -298,7 +297,7 @@ Use `runs_evidence` with `run_read` to inspect the outcome without downloading t
 }
 ```
 
-`evidence` is null while `pending`, after `expired`, and for `available` results without a recorded observation (including pre-upgrade results). `started_or_unknown` does not prove the agent started. Cleanup and session disposition describe the terminal decision, not current reservations. A warning count of zero with partial coverage is not evidence that every tool succeeded. A null `validation_passed` means no validation decision is reported. Check external effects before retrying.
+`evidence` is null while `pending`, after `expired`, and for `available` results without a recorded observation. `started_or_unknown` does not prove the agent started. Cleanup and session disposition describe the terminal decision, not current reservations. A warning count of zero with partial coverage is not evidence that every tool succeeded. A null `validation_passed` means no validation decision is reported. Check external effects before retrying.
 
 ### Reading run metadata
 
@@ -336,7 +335,7 @@ For a profile named `claude-json` configured with the schema below, submit:
 }
 ```
 
-A `required` profile needs both `native_output: true` and the same schema. An `unavailable` profile rejects native requests. The runner reads `structured_output`, validates it again and returns the JSON as the existing output string. Missing structured output fails without falling back to text. The adapter and helper were tested with live Claude Code 2.1.339 on WSL2 x86_64 for a new session and an explicit resume with a simple object schema. Daemon REST/MCP native-mode tests use fixtures. This does not establish native support for the older version pinned in the shipped example.
+A `required` profile needs both `native_output: true` and the same schema. An `unavailable` profile rejects native requests. The runner validates `structured_output` and returns the JSON as an output string. Missing structured output fails the run without falling back to text. Verify that your pinned Claude Code version supports `--json-schema` for both new and resumed sessions.
 
 ## Local operations
 
@@ -372,8 +371,6 @@ ExecStartPre=/usr/local/bin/agent-runner-server --config /etc/agent-runner/confi
 `ExecStartPre` is an optional installation check. It runs configured version probes and a failure blocks startup of the whole unit. Running `doctor` from a login shell, even as the same user, does not test the unit's delegation. Do not grant root privileges or delegate a shared hierarchy. Use trusted agents only: this coordinates cleanup, not isolation from code that can modify cgroup membership.
 
 Native group signaling still takes precedence. Only an explicit opt-in, a successful basic signal check and `EINVAL` for the group flag allow the alternate path. It requires an unfiltered supervisor, a writable non-root subtree and functional `cgroup.kill`. Permission failures and lost identity never select this path. Each supervised process, including probes, joins its own temporary child cgroup before execution. Graceful delivery to current members is best effort; escalation targets the whole leaf. An empty leaf is not proof of a reusable session. Inspect quarantine after crashes.
-
-Isolated x86_64 system services ran synthetic CLI fixtures on `5.15.0-191-generic` with delegation and on `6.12.107+deb13-cloud-amd64` using native signaling. Without opt-in the former rejected the group flag. This does not establish provider compatibility or support for every kernel in either series.
 
 ## Optional input retention
 

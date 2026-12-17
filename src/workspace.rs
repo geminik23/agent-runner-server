@@ -147,11 +147,122 @@ fn linux_resource_path_with_policy(
         return Err(ServiceError::InvalidConfiguration);
     }
     mount_resource_path_with_policy(path, &bytes, reject_nested)
+        .map_err(|_| ServiceError::InvalidConfiguration)
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn mount_resource_path(path: &Path, bytes: &[u8]) -> Result<PathBuf, ServiceError> {
+fn mount_resource_path(path: &Path, bytes: &[u8]) -> Result<PathBuf, MountError> {
     mount_resource_path_with_policy(path, bytes, true)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum MountError {
+    InvalidEntry,
+    AmbiguousPath,
+    NamespaceOverlap,
+}
+
+#[cfg(target_os = "linux")]
+enum MountRoot {
+    Directory { device: (u32, u32), root: PathBuf },
+    Namespace { parent: u32 },
+}
+
+#[cfg(target_os = "linux")]
+struct MountEntry {
+    point: PathBuf,
+    root: MountRoot,
+}
+
+#[cfg(target_os = "linux")]
+impl MountEntry {
+    fn parse(line: &[u8]) -> Result<(u32, Self), MountError> {
+        let mut fields = line.split(|&b| b == b' ').filter(|field| !field.is_empty());
+        let id = mount_number(fields.next().ok_or(MountError::InvalidEntry)?)?;
+        let parent = mount_number(fields.next().ok_or(MountError::InvalidEntry)?)?;
+        let mut device = fields
+            .next()
+            .ok_or(MountError::InvalidEntry)?
+            .splitn(2, |&b| b == b':');
+        let device = (
+            mount_number(device.next().ok_or(MountError::InvalidEntry)?)?,
+            mount_number(device.next().ok_or(MountError::InvalidEntry)?)?,
+        );
+        let root = fields.next().ok_or(MountError::InvalidEntry)?;
+        let point = mount_path(fields.next().ok_or(MountError::InvalidEntry)?)?;
+        // Per-mount options precede a variable number of optional fields.
+        if fields.next() == Some(b"-") || !fields.any(|v| v == b"-") {
+            return Err(MountError::InvalidEntry);
+        }
+        let kind = fields.next().ok_or(MountError::InvalidEntry)?;
+        if fields.nth(1).is_none() {
+            return Err(MountError::InvalidEntry);
+        }
+        let root = if kind == b"nsfs" {
+            if !namespace_root(root) {
+                return Err(MountError::InvalidEntry);
+            }
+            MountRoot::Namespace { parent }
+        } else {
+            MountRoot::Directory {
+                device,
+                root: mount_path(root)?,
+            }
+        };
+        Ok((id, Self { point, root }))
+    }
+
+    fn resource(&self, path: &Path) -> Result<((u32, u32), PathBuf), MountError> {
+        let MountRoot::Directory { device, root } = &self.root else {
+            return Err(MountError::AmbiguousPath);
+        };
+        let relative = path
+            .strip_prefix(&self.point)
+            .map_err(|_| MountError::AmbiguousPath)?;
+        Ok((*device, root.join(relative)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_number(bytes: &[u8]) -> Result<u32, MountError> {
+    if bytes.len() > 1 && bytes.starts_with(b"0") || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(MountError::InvalidEntry);
+    }
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(MountError::InvalidEntry)
+}
+
+#[cfg(target_os = "linux")]
+fn namespace_root(root: &[u8]) -> bool {
+    // nsfs_show_path prints the namespace kind and ns_common.inum, not a directory.
+    let Some(colon) = root.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    matches!(
+        &root[..colon],
+        b"net" | b"mnt" | b"pid" | b"user" | b"uts" | b"ipc" | b"cgroup" | b"time"
+    ) && root[colon..]
+        .strip_prefix(b":[")
+        .and_then(|v| v.strip_suffix(b"]"))
+        .is_some_and(|v| matches!(mount_number(v), Ok(1..)))
+}
+
+#[cfg(target_os = "linux")]
+fn mount_path(field: &[u8]) -> Result<PathBuf, MountError> {
+    use std::os::unix::ffi::OsStringExt;
+    let decoded = decode_mount_field(field).map_err(|_| MountError::InvalidEntry)?;
+    if !decoded.starts_with(b"/")
+        || decoded.contains(&0)
+        || decoded
+            .split(|&b| b == b'/')
+            .any(|part| matches!(part, b"." | b".."))
+    {
+        return Err(MountError::InvalidEntry);
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
 }
 
 #[cfg(target_os = "linux")]
@@ -159,49 +270,52 @@ fn mount_resource_path_with_policy(
     path: &Path,
     bytes: &[u8],
     reject_nested: bool,
-) -> Result<PathBuf, ServiceError> {
-    use std::os::unix::ffi::OsStringExt;
-    let mut enclosing: Option<(PathBuf, PathBuf)> = None;
-    let mut points = std::collections::HashSet::new();
+) -> Result<PathBuf, MountError> {
+    let mut mounts = HashMap::new();
     for line in bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
     {
-        let fields: Vec<_> = line
-            .split(|byte| *byte == b' ')
-            .filter(|field| !field.is_empty())
-            .collect();
-        if fields.len() < 6 {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-        let root = PathBuf::from(std::ffi::OsString::from_vec(decode_mount_field(fields[3])?));
-        let point = PathBuf::from(std::ffi::OsString::from_vec(decode_mount_field(fields[4])?));
-        if !root.is_absolute() || !point.is_absolute() {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-        if !points.insert(point.clone())
-            && (path.starts_with(&point) || (reject_nested && point.starts_with(path)))
-        {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-        if reject_nested && point != path && point.starts_with(path) {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-        if path.starts_with(&point)
-            && enclosing.as_ref().is_none_or(|(_, current)| {
-                point.components().count() > current.components().count()
-            })
-        {
-            enclosing = Some((root, point));
+        let (id, entry) = MountEntry::parse(line)?;
+        if mounts.insert(id, entry).is_some() {
+            return Err(MountError::InvalidEntry);
         }
     }
-    let (root, point) = enclosing.ok_or(ServiceError::InvalidConfiguration)?;
-    let relative = path
-        .strip_prefix(point)
-        .map_err(|_| ServiceError::InvalidConfiguration)?;
-    let resource = root.join(relative);
+    let mut points = std::collections::HashSet::new();
+    let mut enclosing: Option<&MountEntry> = None;
+    for entry in mounts.values() {
+        let point = &entry.point;
+        if matches!(entry.root, MountRoot::Namespace { .. }) {
+            if path.starts_with(point) || point.starts_with(path) {
+                return Err(MountError::NamespaceOverlap);
+            }
+        } else if path.starts_with(point) {
+            if !points.insert(point) {
+                return Err(MountError::AmbiguousPath);
+            }
+            if enclosing.is_none_or(|current| point.starts_with(&current.point)) {
+                enclosing = Some(entry);
+            }
+        } else if reject_nested && point.starts_with(path) {
+            return Err(MountError::AmbiguousPath);
+        }
+    }
+    let (device, resource) = enclosing.ok_or(MountError::AmbiguousPath)?.resource(path)?;
     if resource.to_str().is_none_or(|text| text.len() > 2048) {
-        return Err(ServiceError::InvalidConfiguration);
+        return Err(MountError::InvalidEntry);
+    }
+    // A namespace attachment outside the visible path may still overlap a bind alias.
+    // Resolve it on its parent filesystem, independent of mountinfo row order.
+    for entry in mounts.values() {
+        if let MountRoot::Namespace { parent } = entry.root {
+            let host = mounts.get(&parent).ok_or(MountError::AmbiguousPath)?;
+            let (host_device, attachment) = host.resource(&entry.point)?;
+            if host_device == device
+                && (resource.starts_with(&attachment) || attachment.starts_with(&resource))
+            {
+                return Err(MountError::NamespaceOverlap);
+            }
+        }
     }
     Ok(resource)
 }
@@ -1050,6 +1164,181 @@ fn private_directory(path: &Path) -> Result<(), ServiceError> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    const BASE: &str = "10 1 8:1 / / rw - ext4 /dev/test rw\n";
+    const ALIAS: &str = "11 10 8:1 /data/repo /alias rw - ext4 /dev/test rw\n";
+
+    #[test]
+    fn unrelated_namespace_mounts_preserve_resource_and_capacity_keys() {
+        let keys = |path: &str, mounts: &str| {
+            let directory = Directory {
+                path: path.into(),
+                resource_path: mount_resource_path(Path::new(path), mounts.as_bytes()).unwrap(),
+                device: 0x801,
+                inode: 42,
+                ancestors: vec![(0x801, 42)],
+            };
+            let mut plan = WorkspacePlan {
+                id: "repo".into(),
+                revision: "v1".into(),
+                access: WorkspaceAccess::Exclusive,
+                location: Location::Existing {
+                    directory: directory.clone(),
+                },
+            };
+            let existing = plan.resource_key("s1").unwrap();
+            plan.location = Location::Managed {
+                root: directory,
+                max_sessions: 4,
+            };
+            (
+                existing,
+                plan.resource_key("s1").unwrap(),
+                plan.managed_capacity_key().unwrap(),
+            )
+        };
+        let baseline = format!("{BASE}{ALIAS}");
+        let expected = keys("/data/repo", &baseline);
+        assert_eq!(
+            expected,
+            (
+                "801:/data/repo".into(),
+                "801:/data/repo/s1".into(),
+                Some(("801:/data/repo".into(), 4))
+            )
+        );
+        // Joining an empty suffix at a bind mount root preserves a trailing slash in stored keys.
+        let alias_keys = keys("/alias", &baseline);
+        assert_eq!(alias_keys.0, "801:/data/repo/");
+        assert_eq!(
+            keys("/alias/src", &baseline),
+            keys("/data/repo/src", &baseline)
+        );
+        let net = "12 10 0:4 net:[4026531992] /run/netns/demo rw - nsfs nsfs rw\n";
+        let mnt = "13 10 0:4 mnt:[42] /data/repo-other/space\\040name rw shared:1 master:2 - nsfs nsfs rw\n";
+        for mounts in [
+            format!("{baseline}{net}"),
+            format!("{mnt}{net}{ALIAS}{BASE}"),
+        ] {
+            assert_eq!(keys("/data/repo", &mounts), expected);
+            assert_eq!(keys("/alias", &mounts), alias_keys);
+            assert_eq!(
+                keys("/alias/src", &mounts),
+                keys("/data/repo/src", &baseline)
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_mounts_require_disjoint_paths_even_for_owner_roots() {
+        let target = Path::new("/work/a b");
+        for kind in ["net", "mnt", "pid", "user", "uts", "ipc", "cgroup", "time"] {
+            for point in [
+                "/work",
+                r"/work/a\040b",
+                r"/work/a\040b/ns",
+                r"/work/a\040backup/ns",
+            ] {
+                let info = format!(
+                    "{BASE}20 10 0:4 {kind}:[4294967295] {point} rw future:1 - nsfs nsfs rw\n"
+                );
+                for nested in [false, true] {
+                    let got = mount_resource_path_with_policy(target, info.as_bytes(), nested);
+                    if point.ends_with("backup/ns") {
+                        assert_eq!(got.unwrap(), target);
+                    } else {
+                        assert_eq!(got, Err(MountError::NamespaceOverlap));
+                    }
+                }
+            }
+        }
+        let ordinary = format!("{BASE}20 10 8:1 /src /work/child rw - ext4 /dev/test rw\n");
+        let owner = Path::new("/work");
+        assert_eq!(
+            mount_resource_path_with_policy(owner, ordinary.as_bytes(), false).unwrap(),
+            owner
+        );
+        assert_eq!(
+            mount_resource_path(owner, ordinary.as_bytes()),
+            Err(MountError::AmbiguousPath)
+        );
+    }
+
+    #[test]
+    fn namespace_attachments_are_checked_through_bind_aliases_in_both_directions() {
+        for (path, parent, point) in [
+            ("/alias", 10, "/data/repo/handle"),
+            ("/data/repo", 11, "/alias/handle"),
+        ] {
+            let ns = format!("12 {parent} 0:4 net:[123] {point} rw - nsfs nsfs rw\n");
+            for info in [format!("{BASE}{ALIAS}{ns}"), format!("{ns}{ALIAS}{BASE}")] {
+                assert_eq!(
+                    mount_resource_path(Path::new(path), info.as_bytes()),
+                    Err(MountError::NamespaceOverlap)
+                );
+            }
+        }
+        let other = "11 10 8:2 /data/repo /alias rw - ext4 /dev/other rw\n";
+        let info = format!("{BASE}{other}12 11 0:4 net:[123] /alias/handle rw - nsfs nsfs rw\n");
+        assert_eq!(
+            mount_resource_path(Path::new("/data/repo"), info.as_bytes()).unwrap(),
+            Path::new("/data/repo")
+        );
+    }
+
+    #[test]
+    fn namespace_exclusion_never_guesses_the_attachment_parent() {
+        for parent in ["99", "12", "11"] {
+            let info =
+                format!("{BASE}{ALIAS}12 {parent} 0:4 net:[9] /run/demo rw - nsfs nsfs rw\n");
+            assert_eq!(
+                mount_resource_path(Path::new("/work"), info.as_bytes()),
+                Err(MountError::AmbiguousPath)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_mounts_are_not_treated_as_unrelated_namespaces() {
+        let target = Path::new("/work");
+        for root in [
+            "net:[]",
+            "net:[0]",
+            "net:[+1]",
+            "net:[01]",
+            "mnt:[-1]",
+            "pid:[4294967296]",
+            "net:[42]extra",
+            "unknown:[1]",
+            "net:1",
+            "/net:[1]",
+            r"net:[\061]",
+        ] {
+            let info = format!("{BASE}12 10 0:4 {root} /run/demo rw - nsfs nsfs rw\n");
+            assert_eq!(
+                mount_resource_path(target, info.as_bytes()),
+                Err(MountError::InvalidEntry),
+                "{root}"
+            );
+        }
+        for line in [
+            "12 10 0:4 net:[1] /run/demo rw - ext4 nsfs rw",
+            "12 10 0:4 relative /run/demo rw - ext4 /dev/test rw",
+            "12 10 0:4 net:[1] demo rw - nsfs nsfs rw",
+            "12 10 0:4 net:[1] /run/../work rw - nsfs nsfs rw",
+            r"12 10 0:4 net:[1] /run/bad\777 rw - nsfs nsfs rw",
+            "12 10 0:4 net:[1] /run/demo rw nsfs nsfs rw",
+            "12 10 0:4 net:[1] /run/demo rw - nsfs",
+            "10 10 0:4 net:[1] /run/demo rw - nsfs nsfs rw",
+        ] {
+            let info = format!("{BASE}{line}\n");
+            assert_eq!(
+                mount_resource_path(target, info.as_bytes()),
+                Err(MountError::InvalidEntry),
+                "{line}"
+            );
+        }
+    }
 
     #[test]
     fn mount_aliases_resolve_to_the_same_underlying_resource() {
