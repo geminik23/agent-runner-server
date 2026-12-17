@@ -4,7 +4,7 @@
 
 Run Codex, Claude Code, and OpenCode as asynchronous jobs over REST or MCP. Submit a request, receive a run ID, and retrieve the outcome later without keeping a connection open or managing CLI processes.
 
-The project began as a server-side use case for the `ai-agents` framework. The current implementation supports coding-agent CLIs first; `ai-agents` integration is not yet implemented.
+The project began as a server-side use case for the [`ai-agents`](https://github.com/geminik23/ai-agents) framework. The current implementation supports coding-agent CLIs first; `ai-agents` integration is not yet implemented.
 
 [Quick start](#quick-start-with-the-dummy-backend) · [Agent setup](docs/agents.md) · [REST and MCP](docs/api.md) · [Operations](docs/operations.md)
 
