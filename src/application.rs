@@ -34,6 +34,7 @@ use crate::{
         ExecutionRequest, ExecutionResult, SessionDisposition, SessionRef, SessionRequest,
         WarningObservation, WorkingDirectory,
     },
+    file_lock::FileLock,
     storage::{
         AdmissionOutcome, EventSummary, Namespace, RunSummary, SqliteStore, StorageError,
         StoredResult, TerminalState,
@@ -159,7 +160,9 @@ impl fmt::Display for ServiceError {
             Self::Access(error) => write!(formatter, "{error}"),
             Self::Storage(error) => write!(formatter, "{error}"),
             Self::InvalidConfiguration => formatter.write_str("invalid run service configuration"),
-            Self::AlreadyRunning => formatter.write_str("run service already owns this database"),
+            Self::AlreadyRunning => {
+                formatter.write_str("the database or execution state is locked")
+            }
             Self::Unavailable => formatter.write_str("run service unavailable"),
         }
     }
@@ -412,7 +415,7 @@ impl Shared {
 pub struct RunService {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
-    database_thread: Option<thread::JoinHandle<()>>,
+    database_thread: Option<thread::JoinHandle<Result<(), ServiceError>>>,
 }
 
 /// A request handle whose lifetime does not own workers or the database guard.
@@ -549,12 +552,11 @@ impl RunService {
         let states = owned_states(&profile_map.values().cloned().collect::<Vec<_>>())?;
         let path = path.as_ref().to_path_buf();
         let registry = workspaces.clone();
-        let (store, guard, workspace_guard) = tokio::task::spawn_blocking(move || {
-            let (mut store, guard, workspace) =
-                open_owned_store(&path, registry.as_deref(), &states, Some(&capacity))?;
-            store.configure_inputs(inputs)?;
-            store.configure_capacity(capacity)?;
-            Ok::<_, ServiceError>((store, guard, workspace))
+        let mut owned = tokio::task::spawn_blocking(move || {
+            let mut owned = open_owned_store(&path, registry.as_deref(), &states, Some(&capacity))?;
+            owned.store.configure_inputs(inputs)?;
+            owned.store.configure_capacity(capacity)?;
+            Ok::<_, ServiceError>(owned)
         })
         .await
         .map_err(|_| ServiceError::Unavailable)??;
@@ -569,17 +571,14 @@ impl RunService {
 
         let actor_shutdown = shutdown.clone();
         let database_thread = thread::spawn(move || {
-            let _guard = guard;
-            let mut workspace_guard = workspace_guard;
-            let mut store = store;
+            let store = &mut owned.store;
+            let workspace_guard = &mut owned.workspace;
             let mut poisoned = false;
             while let Some(message) = receiver.blocking_recv() {
                 match message {
                     DbMessage::Task(task) if !poisoned => {
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            task(&mut store)
-                        }))
-                        .is_err()
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(store)))
+                            .is_err()
                         {
                             poisoned = true;
                             actor_available.store(false, Ordering::Release);
@@ -596,7 +595,7 @@ impl RunService {
                                 workspace_guard
                                     .as_mut()
                                     .ok_or(ServiceError::InvalidConfiguration)?
-                                    .start(key, &mut store)
+                                    .start(key, store)
                             }))
                             .unwrap_or(Err(ServiceError::Unavailable))
                         };
@@ -631,6 +630,7 @@ impl RunService {
                     DbMessage::Stop => break,
                 }
             }
+            owned.close()
         });
         if let Err(error) = database
             .call(move |store| {
@@ -1093,7 +1093,7 @@ impl RunService {
             tokio::task::spawn_blocking(move || handle.join())
                 .await
                 .map_err(|_| ServiceError::Unavailable)?
-                .map_err(|_| ServiceError::Unavailable)?;
+                .map_err(|_| ServiceError::Unavailable)??;
         }
         if self.shared.failed.load(Ordering::Acquire) {
             Err(ServiceError::Unavailable)
@@ -1623,22 +1623,29 @@ impl Drop for RunService {
             let workers = std::mem::take(&mut self.workers);
             let database = self.shared.database.clone();
             thread::spawn(move || {
-                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()
-                {
-                    runtime.block_on(async move {
-                        for worker in workers {
-                            let _ = worker.await;
-                        }
-                        let _ = database.stop().await;
-                    });
-                } else {
-                    let _ = database.sender.blocking_send(DbMessage::Stop);
+                // The workers run on their original runtime. Joining them needs no new runtime.
+                for worker in workers {
+                    let _ = futures::executor::block_on(worker);
                 }
+                let _ = database.sender.blocking_send(DbMessage::Stop);
                 let _ = database_thread.join();
             });
         }
+    }
+}
+
+// Keep this field order for early returns and cancelled initialization as well as explicit close.
+pub(crate) struct OwnedStore {
+    pub(crate) store: SqliteStore,
+    pub(crate) workspace: Option<WorkspaceOwnership>,
+    database_lock: FileLock,
+}
+
+impl OwnedStore {
+    pub(crate) fn close(self) -> Result<(), ServiceError> {
+        drop(self.store);
+        let result = self.workspace.map_or(Ok(()), WorkspaceOwnership::close);
+        result.and(self.database_lock.release())
     }
 }
 
@@ -1649,7 +1656,7 @@ pub(crate) fn open_owned_store(
     registry: Option<&WorkspaceRegistry>,
     states: &[(String, PathBuf, PathBuf)],
     capacity: Option<&crate::storage::capacity::CapacityPolicy>,
-) -> Result<(SqliteStore, File, Option<WorkspaceOwnership>), ServiceError> {
+) -> Result<OwnedStore, ServiceError> {
     if let Some(registry) = registry
         && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
@@ -1671,11 +1678,15 @@ pub(crate) fn open_owned_store(
         None
     };
     drop(readonly);
-    let mut store = open_locked_store(&canonical, &guard)?;
+    let mut store = open_locked_store(&canonical, guard.file())?;
     if let Some(owner) = &mut owner {
         owner.reconcile(&mut store)?;
     }
-    Ok((store, guard, owner))
+    Ok(OwnedStore {
+        store,
+        workspace: owner,
+        database_lock: guard,
+    })
 }
 
 /// Collects the native state directories whose owners must be held with the database.
@@ -1699,7 +1710,7 @@ pub(crate) fn owned_states(
     Ok(states)
 }
 
-fn lock_database(path: &Path) -> Result<(File, PathBuf), ServiceError> {
+fn lock_database(path: &Path) -> Result<(FileLock, PathBuf), ServiceError> {
     let database_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1719,14 +1730,13 @@ fn lock_database(path: &Path) -> Result<(File, PathBuf), ServiceError> {
             return Err(ServiceError::InvalidConfiguration);
         }
     }
-    database_file
-        .try_lock()
-        .map_err(|_| ServiceError::AlreadyRunning)?;
+    let guard = FileLock::exclusive(database_file)?;
     let canonical = path.canonicalize().map_err(|_| ServiceError::Unavailable)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let locked = database_file
+        let locked = guard
+            .file()
             .metadata()
             .map_err(|_| ServiceError::Unavailable)?;
         let named = std::fs::metadata(&canonical).map_err(|_| ServiceError::Unavailable)?;
@@ -1734,7 +1744,7 @@ fn lock_database(path: &Path) -> Result<(File, PathBuf), ServiceError> {
             return Err(ServiceError::InvalidConfiguration);
         }
     }
-    Ok((database_file, canonical))
+    Ok((guard, canonical))
 }
 
 fn open_locked_store(path: &Path, guard: &File) -> Result<SqliteStore, ServiceError> {
@@ -3243,5 +3253,133 @@ mod check_tests {
             failure: None,
         };
         assert!(!check.fresh());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod file_lock_ownership {
+    use super::*;
+    use crate::{
+        access::AccessLimits,
+        maintenance::Maintenance,
+        runtimes::dummy::{DummyBackend, DummyScenario},
+    };
+
+    async fn service(path: &Path) -> RunService {
+        let access = ClientAccessControl::new(
+            [],
+            [],
+            AccessLimits {
+                max_request_bytes: 4096,
+                max_skill_bytes: 1024,
+                max_identifier_bytes: 128,
+            },
+        )
+        .unwrap();
+        let profile = BackendProfile {
+            profile_id: "dummy".into(),
+            revision: "v1".into(),
+            state_realm: "dummy".into(),
+            backend: Arc::new(DummyBackend::new(DummyScenario::Success, 0)),
+        };
+        let limits = RunLimits {
+            max_outstanding: 4,
+            max_workers: 1,
+            database_queue: 8,
+            event_buffer: 8,
+            max_events_per_run: 8,
+            max_event_bytes: 512,
+            max_result_bytes: 1024,
+            max_page_size: 8,
+            run_timeout: Duration::from_secs(5),
+            cleanup_grace: Duration::from_secs(1),
+            poll_interval: Duration::from_millis(5),
+        };
+        RunService::open(path, Arc::new(access), vec![profile], limits)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn database_reopens_with_retained_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let (lock, _) = lock_database(&path).unwrap();
+        let copy = lock.file().try_clone().unwrap();
+        let busy = || {
+            assert!(matches!(
+                lock_database(&path),
+                Err(ServiceError::AlreadyRunning)
+            ))
+        };
+        busy();
+        drop(lock);
+        let _owner = lock_database(&path).expect("database lock outlived its owner");
+        drop(copy);
+        busy();
+    }
+
+    #[tokio::test]
+    async fn drop_and_cancelled_shutdown_hold_ownership_until_the_actor_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        for cancel in [false, true] {
+            let service = service(&path).await;
+            let handle = service.handle();
+            let sender = &handle.shared.database.sender;
+            let (ready, started) = oneshot::channel();
+            let (resume, gate) = std::sync::mpsc::channel();
+            sender
+                .send(DbMessage::Task(Box::new(move |_| {
+                    ready.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                })))
+                .await
+                .unwrap();
+            started.await.unwrap();
+            if cancel {
+                let mut shutdown = Box::pin(service.shutdown());
+                assert!(futures::poll!(&mut shutdown).is_pending());
+                drop(shutdown);
+            } else {
+                drop(service);
+            }
+            assert!(matches!(
+                Maintenance::open(&path, &[], None),
+                Err(ServiceError::AlreadyRunning)
+            ));
+            resume.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), sender.closed())
+                .await
+                .unwrap();
+            Maintenance::open(&path, &[], None)
+                .unwrap()
+                .close()
+                .unwrap();
+            drop(handle);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_release_and_reports_unlock_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let first = service(&path).await;
+        let handle = first.handle();
+        first.shutdown().await.unwrap();
+        let next = service(&path).await;
+        next.shared
+            .database
+            .call(|_| {
+                crate::file_lock::FAIL_UNLOCK.set(true);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            next.shutdown().await,
+            Err(ServiceError::Unavailable)
+        ));
+        drop(handle);
     }
 }

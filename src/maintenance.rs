@@ -4,25 +4,20 @@
 
 use std::{
     fmt,
-    fs::File,
     path::{Path, PathBuf},
 };
 
 use crate::{
-    application::{BackendProfile, ServiceError, open_owned_store, owned_states},
+    application::{BackendProfile, OwnedStore, ServiceError, open_owned_store, owned_states},
     core::{CleanupState, SessionDisposition},
-    storage::{
-        Namespace, QuarantineKind, QuarantinedRun, SqliteStore, StorageError, service::ServiceClock,
-    },
-    workspace::{WorkspaceConfig, WorkspaceOwnership, WorkspaceRegistry},
+    storage::{Namespace, QuarantineKind, QuarantinedRun, StorageError, service::ServiceClock},
+    workspace::{WorkspaceConfig, WorkspaceRegistry},
 };
 
 /// Holds the daemon's exclusive locks while an operator inspects or releases quarantined runs.
 pub struct Maintenance {
-    store: SqliteStore,
-    owner: Option<WorkspaceOwnership>,
+    owned: OwnedStore,
     registry: Option<WorkspaceRegistry>,
-    _guard: File,
 }
 
 /// Reports which release was applied to a quarantined run.
@@ -110,20 +105,20 @@ impl Maintenance {
             .transpose()?;
         let states = owned_states(profiles)?;
         // Maintenance never claims jobs. It must remain available to settle a retired group.
-        let (mut store, guard, owner) =
-            open_owned_store(database, registry.as_ref(), &states, None)?;
-        store.service_recover(ServiceClock::Wall)?;
-        Ok(Self {
-            store,
-            owner,
-            registry,
-            _guard: guard,
-        })
+        let mut owned = open_owned_store(database, registry.as_ref(), &states, None)?;
+        owned.store.service_recover(ServiceClock::Wall)?;
+        Ok(Self { owned, registry })
+    }
+
+    /// Releases ownership and reports lock cleanup failures that Drop cannot return.
+    /// A failure does not undo a completed maintenance operation.
+    pub fn close(self) -> Result<(), ServiceError> {
+        self.owned.close()
     }
 
     /// Lists terminal runs that still hold a session reservation or a workspace.
     pub fn quarantined(&self) -> Result<Vec<QuarantinedRun>, ServiceError> {
-        self.store.quarantined_runs().map_err(Into::into)
+        self.owned.store.quarantined_runs().map_err(Into::into)
     }
 
     /// Resolves the visible directory of a quarantined run's workspace from the current configuration.
@@ -171,7 +166,7 @@ impl Maintenance {
         }
         let (released, outcome) = match entry.kind {
             QuarantineKind::BoundSession => (
-                self.store.settle_session(
+                self.owned.store.settle_session(
                     namespace,
                     run_id,
                     CleanupState::Settled,
@@ -180,11 +175,15 @@ impl Maintenance {
                 Release::Resumable,
             ),
             QuarantineKind::UnboundSession => (
-                self.store.abandon_unbound_session(namespace, run_id)?,
+                self.owned
+                    .store
+                    .abandon_unbound_session(namespace, run_id)?,
                 Release::Abandoned,
             ),
             QuarantineKind::UnstartedWorkspace => (
-                self.store.settle_unstarted_workspace(namespace, run_id)?,
+                self.owned
+                    .store
+                    .settle_unstarted_workspace(namespace, run_id)?,
                 Release::Unstarted,
             ),
             QuarantineKind::Unrecognized => return Err(ReleaseError::Unsupported),
@@ -193,8 +192,8 @@ impl Maintenance {
             return Err(ReleaseError::Unsupported);
         }
         // Settle the journal entries now instead of leaving them for the next daemon start.
-        if let Some(owner) = &mut self.owner {
-            owner.reconcile(&mut self.store)?;
+        if let Some(owner) = &mut self.owned.workspace {
+            owner.reconcile(&mut self.owned.store)?;
         }
         Ok(outcome)
     }

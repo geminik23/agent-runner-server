@@ -4,6 +4,7 @@ pub mod access;
 pub mod application;
 pub mod core;
 pub mod delivery;
+mod file_lock;
 pub mod maintenance;
 pub mod observations;
 pub mod process;

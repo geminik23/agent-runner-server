@@ -1,0 +1,121 @@
+name: Manual CI
+run-name: Manual ${{ inputs.scope }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Checks (release is expensive: builds, upgrade and two VMs)'
+        type: choice
+        required: true
+        default: core
+        options: [core, audit, linux, release]
+      sample:
+        description: 'Linux only: boot one guest (release always checks both paths)'
+        type: choice
+        default: delegated
+        options: [delegated, native]
+      release_sha:
+        description: 'Release only: enter the full commit SHA of the selected ref'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-ci
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.scope == 'release' && 75 || inputs.scope == 'linux' && 35 || inputs.scope == 'audit' && 8 || 25 }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      SCOPE: ${{ inputs.scope }}
+      SAMPLE: ${{ inputs.sample }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Check selection before setup
+        id: selection
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+          case "$SCOPE" in
+            core|audit) ;;
+            linux) [[ $SAMPLE == delegated || $SAMPLE == native ]] ;;
+            release) [[ $RELEASE_SHA == "$GITHUB_SHA" ]] || { echo 'Select the ref matching release_sha'; exit 1; } ;;
+            *) exit 1 ;;
+          esac
+          uname -srmo
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Audit locked dependencies
+        id: audit
+        if: inputs.scope == 'audit' || inputs.scope == 'release'
+        timeout-minutes: 6
+        run: bash .github/ci/audit.sh
+
+      - name: Check documentation and Rust targets
+        id: core
+        if: inputs.scope == 'core' || inputs.scope == 'release'
+        timeout-minutes: 22
+        run: |
+          python3 .github/ci/docs.py
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --locked --bins
+          /usr/bin/python3 .github/ci/smoke.py target/debug
+          cargo test --locked --all-targets --no-fail-fast | tee "$RUNNER_TEMP/tests.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/tests.log"
+
+      - name: Package, install and check upgrade at the Rust floor
+        id: package
+        if: inputs.scope == 'release'
+        timeout-minutes: 32
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 check --locked --all-targets
+          /usr/bin/python3 .github/ci/release.py "$RUNNER_TEMP/candidate"
+
+      - name: Check Linux supervision and recovery
+        id: linux
+        if: inputs.scope == 'linux' || inputs.scope == 'release'
+        timeout-minutes: 25
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 cpio
+          if [[ $SCOPE == linux ]]; then
+            cargo build --locked --bins
+            python3 .github/ci/linux/boot.py target/debug "$SAMPLE"
+          else
+            python3 .github/ci/linux/boot.py "$RUNNER_TEMP/candidate/bin" delegated native
+          fi
+
+      - name: Report scope and coverage
+        if: always()
+        env:
+          STARTED: ${{ steps.selection.outputs.started }}
+          CORE: ${{ steps.core.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          PACKAGE: ${{ steps.package.outcome }}
+          LINUX: ${{ steps.linux.outcome }}
+        run: |
+          {
+            echo "### $SCOPE · $GITHUB_SHA"
+            if [[ -n $STARTED ]]; then echo "Elapsed: $(( $(date +%s) - STARTED )) s"; fi
+            echo "Core: $CORE · Audit: $AUDIT · Package/upgrade: $PACKAGE · Linux: $LINUX"
+            if [[ $SCOPE == linux ]]; then echo "Guest: $SAMPLE"; fi
+            echo 'Skipped: outside selection or blocked by an earlier step. No live agents, WSL or publishing.'
+          } >> "$GITHUB_STEP_SUMMARY"

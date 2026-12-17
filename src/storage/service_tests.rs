@@ -2200,7 +2200,12 @@ fn journal_checkpoint_recovers_each_interrupted_commit_boundary() {
                     store.service_finish(&job, &success(), 1002, 1024).unwrap();
                     owner.settle(&key).unwrap();
                 }
-                Err(_) => {
+                Err(error) => {
+                    assert_eq!(
+                        owner.checkpoint_hit(),
+                        Some(stage),
+                        "unexpected error: {error}"
+                    );
                     interrupted_run = Some(job.run_id);
                     break;
                 }
@@ -2211,7 +2216,11 @@ fn journal_checkpoint_recovers_each_interrupted_commit_boundary() {
         drop(owner);
         drop(store);
         let mut store = SqliteStore::open(&path).unwrap();
-        let mut owner = registry.acquire_owner(&path, &[], &store).unwrap();
+        let mut owner = registry
+            .acquire_owner(&path, &[], &store)
+            .unwrap_or_else(|error| {
+                panic!("checkpoint stage {stage}: reacquisition failed: {error:?}")
+            });
         owner.verify(&store).unwrap();
         owner.reconcile(&mut store).unwrap();
         store.service_recover(1003).unwrap();
@@ -2269,7 +2278,8 @@ fn rejected_old_database_preserves_checkpoint_recovery_intent() {
                 store.service_finish(&job, &success(), 1002, 1024).unwrap();
                 owner.settle(&key).unwrap();
             }
-            Err(_) => {
+            Err(error) => {
+                assert_eq!(owner.checkpoint_hit(), Some(2), "unexpected error: {error}");
                 interrupted = true;
                 break;
             }

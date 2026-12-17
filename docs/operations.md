@@ -55,6 +55,12 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 | `owner_mismatch` / `owner_missing` | Database and native state paths, devices and inodes; preserve the original installation |
 | `database_sidecar_unverified` / `checkpoint_unverified` / `journal_pending` | A stopped, consistent snapshot cannot be established; use the matching build and recovery procedure |
 
+## Ownership and restart
+
+The daemon and offline maintenance take the same exclusive locks. If the database or execution state is locked, check for a running or stopping daemon and any maintenance command using the same database, ownership directory or native state. The message does not identify the holder. Wait for shutdown to finish and never delete ownership records or journals to bypass a conflict.
+
+A successful shutdown releases the instance locks, not quarantined resources. If `quarantine release` reports that the release was applied but lock cleanup failed, the change was not rolled back. Check for other owners and inspect `quarantine list` before deciding what to do next.
+
 ## Failures, cancellation and quarantine
 
 An unsuccessful run may leave its session or workspace reserved until an operator confirms it is safe to reuse. Run records survive daemon restarts, but an interrupted CLI run is not automatically resumed or retried. CLI-wide blocks below apply only to runs of the same CLI using the same native state directory.
