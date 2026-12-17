@@ -127,8 +127,8 @@ async fn serve(path: OsString) -> Result<(), ServerError> {
 
 fn describe(error: &ServerError) -> String {
     match error {
-        ServerError::Service(ServiceError::AlreadyRunning) => {
-            "the database is in use; stop the daemon first".into()
+        ServerError::Service(inner @ ServiceError::AlreadyRunning) => {
+            format!("{inner}; check for an active daemon or maintenance operation")
         }
         ServerError::Service(inner) => format!("{error}: {inner}"),
         _ => error.to_string(),
@@ -142,11 +142,14 @@ fn quarantine(path: OsString, args: &[&str]) -> Result<ExitCode, String> {
             let entries = maintenance
                 .quarantined()
                 .map_err(|error| error.to_string())?;
-            if entries.is_empty() {
-                println!("no quarantined runs");
-            }
             for entry in &entries {
                 print_entry(entry, maintenance.workspace_directory(entry));
+            }
+            maintenance
+                .close()
+                .map_err(|error| format!("could not release maintenance locks: {error}"))?;
+            if entries.is_empty() {
+                println!("no quarantined runs");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -191,6 +194,9 @@ fn quarantine(path: OsString, args: &[&str]) -> Result<ExitCode, String> {
             let release = maintenance
                 .release(&namespace, run_id)
                 .map_err(|error| format!("{run_id}: {error}"))?;
+            maintenance.close().map_err(|error| {
+                format!("{run_id}: release applied but lock cleanup failed: {error}; inspect state before retrying")
+            })?;
             println!(
                 "{run_id}: {}",
                 match release {

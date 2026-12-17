@@ -1120,6 +1120,36 @@ fn native_state_backend(root: &Path, wait: bool) -> Arc<WorkspaceBackend> {
 }
 
 #[tokio::test]
+async fn maintenance_and_service_handoff_requires_the_previous_owner_to_finish() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    prepare_directories(root);
+    let backend = native_state_backend(root, false);
+    let open = || {
+        RunService::open_with_workspaces(
+            root.join("runs.sqlite"),
+            access(),
+            profiles(backend.clone()),
+            limits(),
+            None,
+            None,
+            Some(config(root)),
+        )
+    };
+    let first = open().await.unwrap();
+    first.begin_shutdown();
+    assert!(matches!(
+        maintenance(root, backend.clone()),
+        Err(ServiceError::AlreadyRunning)
+    ));
+    first.shutdown().await.unwrap();
+    let offline = maintenance(root, backend.clone()).unwrap();
+    assert!(matches!(open().await, Err(ServiceError::AlreadyRunning)));
+    offline.close().unwrap();
+    open().await.unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_identity_drift_cannot_install_replacement_anchors() {
     use std::{fs, os::unix::fs::MetadataExt};
     let temp = tempdir().unwrap();

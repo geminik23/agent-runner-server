@@ -50,6 +50,8 @@ pub(super) struct Journal {
     capacity: u64,
     #[cfg(test)]
     checkpoint_fault: Option<u8>,
+    #[cfg(test)]
+    pub(super) checkpoint_hit: Option<u8>,
     sequence_number: u64,
     anchor_lagging: bool,
     deferred_checkpoint_rollback: bool,
@@ -200,6 +202,8 @@ impl Journal {
             capacity: MAX_JOURNAL_BYTES,
             #[cfg(test)]
             checkpoint_fault: None,
+            #[cfg(test)]
+            checkpoint_hit: None,
             sequence_number,
             anchor_lagging: sequence_number != anchored,
             deferred_checkpoint_rollback: false,
@@ -349,6 +353,7 @@ impl Journal {
             .map_err(|_| ServiceError::Unavailable)?;
         #[cfg(test)]
         if self.checkpoint_fault == Some(1) {
+            self.checkpoint_hit = Some(1);
             return Err(ServiceError::Unavailable);
         }
         if store
@@ -360,23 +365,27 @@ impl Journal {
         }
         #[cfg(test)]
         if self.checkpoint_fault == Some(2) {
+            self.checkpoint_hit = Some(2);
             return Err(ServiceError::Unavailable);
         }
         std::fs::rename(&next_journal, &self.path).map_err(|_| ServiceError::Unavailable)?;
         #[cfg(test)]
         if self.checkpoint_fault == Some(3) {
+            self.checkpoint_hit = Some(3);
             return Err(ServiceError::Unavailable);
         }
         std::fs::rename(&next_sequence, self.path.with_extension("seq"))
             .map_err(|_| ServiceError::Unavailable)?;
         #[cfg(test)]
         if self.checkpoint_fault == Some(4) {
+            self.checkpoint_hit = Some(4);
             return Err(ServiceError::Unavailable);
         }
         std::fs::rename(&next_epoch, self.path.with_extension("epoch"))
             .map_err(|_| ServiceError::Unavailable)?;
         #[cfg(test)]
         if self.checkpoint_fault == Some(5) {
+            self.checkpoint_hit = Some(5);
             return Err(ServiceError::Unavailable);
         }
         File::open(parent)
@@ -403,6 +412,7 @@ impl Journal {
     #[cfg(test)]
     pub(super) fn set_checkpoint_fault(&mut self, stage: u8) {
         self.checkpoint_fault = Some(stage);
+        self.checkpoint_hit = None;
     }
 
     pub(super) fn start(&mut self, key: JournalKey) -> Result<(), ServiceError> {

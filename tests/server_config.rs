@@ -909,7 +909,9 @@ async fn quarantine_commands_release_a_session_left_by_a_crashed_daemon() {
     .expect("dummy session was not recorded");
     let busy = quarantine(&config, &["list"]);
     assert!(!busy.status.success());
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("stop the daemon first"));
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("database or execution state is locked")
+    );
     child.0.kill().unwrap();
     child.0.wait().unwrap();
 

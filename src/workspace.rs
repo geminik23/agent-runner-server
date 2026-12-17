@@ -1,5 +1,7 @@
 //! Trusted workspace selection, stable directory identities, and runner ownership.
 
+#[cfg(all(test, target_os = "linux"))]
+mod file_lock_ownership;
 pub(crate) mod journal;
 
 use std::{
@@ -11,7 +13,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::application::ServiceError;
+use crate::{application::ServiceError, file_lock::FileLock};
 
 /// Selects the scheduling policy for a trusted workspace.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -735,12 +737,13 @@ impl WorkspaceRegistry {
             .owner_layout(Some(database), states)
             .map_err(|_| "owner_unverified")?;
         let check = |path: &Path, expected: &serde_json::Value| {
-            existing_owner(path, expected, false)
-                .map_err(|e| match e {
-                    ServiceError::InvalidConfiguration => "owner_mismatch",
-                    _ => "owner_unverified",
-                })?
-                .ok_or("owner_missing")
+            let reason = |e| match e {
+                ServiceError::InvalidConfiguration => "owner_mismatch",
+                _ => "owner_unverified",
+            };
+            let file = open_owner(path).map_err(reason)?.ok_or("owner_missing")?;
+            verify_owner(&file, expected).map_err(reason)?;
+            Ok::<_, &'static str>(file)
         };
         let common = check(&layout.common, &layout.database)?;
         journal::Journal::inspect(
@@ -767,13 +770,17 @@ impl WorkspaceRegistry {
         // Reject stale identities across all realms before creating anchors or recovering a journal.
         layout.preflight()?;
         let (guard, fresh) = lock_owner_file(&layout.common, &layout.database)?;
-        let mut journals = vec![journal::Journal::open(
+        let common = journal::Journal::open(
             &layout.common.with_file_name("runner-journal.jsonl"),
             fresh,
-            &guard,
+            guard.file(),
             store,
-        )?];
-        let mut guards = vec![guard];
+        )?;
+        let mut ownership = WorkspaceOwnership {
+            journals: vec![common],
+            guards: vec![guard],
+            realms: layout.realms,
+        };
         for owner in layout.native {
             if !owner.state.unchanged() {
                 return Err(ServiceError::InvalidConfiguration);
@@ -783,19 +790,15 @@ impl WorkspaceRegistry {
             }
             let (inode, fresh) = lock_owner_file(&owner.inode, &owner.inode_record)?;
             let (path, _) = lock_owner_file(&owner.path, &owner.path_record)?;
-            journals.push(journal::Journal::open(
+            ownership.journals.push(journal::Journal::open(
                 &owner.inode.with_file_name("journal.jsonl"),
                 fresh,
-                &inode,
+                inode.file(),
                 store,
             )?);
-            guards.extend([inode, path]);
+            ownership.guards.extend([inode, path]);
         }
-        Ok(WorkspaceOwnership {
-            _guards: guards,
-            journals,
-            realms: layout.realms,
-        })
+        Ok(ownership)
     }
 }
 
@@ -817,7 +820,7 @@ struct NativeOwner {
 
 impl OwnerLayout {
     fn preflight(&self) -> Result<(), ServiceError> {
-        let common = existing_owner(&self.common, &self.database, true)?;
+        let common = preflight_owner(&self.common, &self.database)?;
         if common.is_none() {
             require_absent_journal(&self.common.with_file_name("runner-journal.jsonl"))?;
         } else if self.database.is_null() {
@@ -825,8 +828,8 @@ impl OwnerLayout {
         }
         for owner in &self.native {
             owner.check_directories()?;
-            let inode = existing_owner(&owner.inode, &owner.inode_record, true)?;
-            let path = existing_owner(&owner.path, &owner.path_record, true)?;
+            let inode = preflight_owner(&owner.inode, &owner.inode_record)?;
+            let path = preflight_owner(&owner.path, &owner.path_record)?;
             if inode.is_none() {
                 if path.is_some() {
                     return Err(ServiceError::InvalidConfiguration);
@@ -835,6 +838,15 @@ impl OwnerLayout {
             } else if self.database.is_null() {
                 return Err(ServiceError::InvalidConfiguration);
             }
+            if let Some(path) = path {
+                path.release()?;
+            }
+            if let Some(inode) = inode {
+                inode.release()?;
+            }
+        }
+        if let Some(common) = common {
+            common.release()?;
         }
         Ok(())
     }
@@ -863,11 +875,7 @@ fn require_absent_journal(path: &Path) -> Result<(), ServiceError> {
     Ok(())
 }
 
-fn existing_owner(
-    path: &Path,
-    expected: &serde_json::Value,
-    startup: bool,
-) -> Result<Option<File>, ServiceError> {
+fn open_owner(path: &Path) -> Result<Option<File>, ServiceError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(target_os = "linux")]
@@ -881,14 +889,25 @@ fn existing_owner(
         Err(_) => return Err(ServiceError::Unavailable),
     };
     validate_owner_file(&file)?;
-    if startup {
-        // Preserve the busy-owner error without trusting a record still being written.
-        file.try_lock_shared()
-            .map_err(|_| ServiceError::AlreadyRunning)?;
-    }
+    Ok(Some(file))
+}
+
+fn preflight_owner(
+    path: &Path,
+    expected: &serde_json::Value,
+) -> Result<Option<FileLock>, ServiceError> {
+    let Some(file) = open_owner(path)? else {
+        return Ok(None);
+    };
+    // Never trust a record that another owner may still be writing.
+    let guard = FileLock::shared(file)?;
+    verify_owner(guard.file(), expected)?;
+    Ok(Some(guard))
+}
+
+fn verify_owner(file: &File, expected: &serde_json::Value) -> Result<(), ServiceError> {
     let mut bytes = Vec::new();
-    (&file)
-        .take(16_385)
+    file.take(16_385)
         .read_to_end(&mut bytes)
         .map_err(|_| ServiceError::Unavailable)?;
     if bytes.len() > 16_384
@@ -896,16 +915,26 @@ fn existing_owner(
     {
         return Err(ServiceError::InvalidConfiguration);
     }
-    Ok(Some(file))
+    Ok(())
 }
 
 pub(crate) struct WorkspaceOwnership {
-    _guards: Vec<File>,
+    // Field order also protects journals on partial construction and early returns.
     journals: Vec<journal::Journal>,
+    guards: Vec<FileLock>,
     realms: HashMap<String, usize>,
 }
 
 impl WorkspaceOwnership {
+    pub(crate) fn close(self) -> Result<(), ServiceError> {
+        drop(self.journals);
+        let mut result = Ok(());
+        for guard in self.guards.into_iter().rev() {
+            result = result.and(guard.release());
+        }
+        result
+    }
+
     pub(crate) fn start(
         &mut self,
         key: journal::JournalKey,
@@ -944,6 +973,11 @@ impl WorkspaceOwnership {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn checkpoint_hit(&self) -> Option<u8> {
+        self.journals[0].checkpoint_hit
+    }
+
     pub(crate) fn verify(&self, store: &crate::storage::SqliteStore) -> Result<(), ServiceError> {
         for journal in &self.journals {
             journal.verify(store)?;
@@ -980,7 +1014,10 @@ fn validate_owner_file(_file: &File) -> Result<(), ServiceError> {
     Ok(())
 }
 
-fn lock_owner_file(path: &Path, record: &serde_json::Value) -> Result<(File, bool), ServiceError> {
+fn lock_owner_file(
+    path: &Path,
+    record: &serde_json::Value,
+) -> Result<(FileLock, bool), ServiceError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(target_os = "linux")]
@@ -988,7 +1025,7 @@ fn lock_owner_file(path: &Path, record: &serde_json::Value) -> Result<(File, boo
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let (mut file, fresh) = match options.open(path) {
+    let (file, fresh) = match options.open(path) {
         Ok(file) => (file, true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             options.create_new(false);
@@ -1000,7 +1037,8 @@ fn lock_owner_file(path: &Path, record: &serde_json::Value) -> Result<(File, boo
         Err(_) => return Err(ServiceError::Unavailable),
     };
     validate_owner_file(&file)?;
-    file.try_lock().map_err(|_| ServiceError::AlreadyRunning)?;
+    let guard = FileLock::exclusive(file)?;
+    let mut file = guard.file();
     let mut bytes = Vec::new();
     (&mut file)
         .take(16_385)
@@ -1022,7 +1060,7 @@ fn lock_owner_file(path: &Path, record: &serde_json::Value) -> Result<(File, boo
     } else if fresh || crate::validation::parse_unique_json(&bytes).ok().as_ref() != Some(record) {
         return Err(ServiceError::InvalidConfiguration);
     }
-    Ok((file, fresh))
+    Ok((guard, fresh))
 }
 
 fn ensure_private_directory(path: &Path) -> Result<(), ServiceError> {
