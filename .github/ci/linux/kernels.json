@@ -1,0 +1,12 @@
+{
+  "delegated": {
+    "release": "5.15.0-191-generic",
+    "url": "https://snapshot.ubuntu.com/ubuntu/20261213T120000Z/pool/main/l/linux-signed/linux-image-5.15.0-191-generic_5.15.0-191.201_amd64.deb",
+    "sha256": "afff2cf447444540ca2ed2272e3ea583efc8616b1a40f1311df876b22ab9e3a1"
+  },
+  "native": {
+    "release": "6.12.107+deb13-cloud-amd64",
+    "url": "https://snapshot.debian.org/file/2786eede2590565ef9887fac2a634c6facb56d57",
+    "sha256": "04434ff520f860423eafe4203d986a35682ce73c2f71baa39e988ca0da93ac91"
+  }
+}
