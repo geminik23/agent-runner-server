@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 462" width="640" height="462" role="img" aria-labelledby="ov-title ov-desc">
+  <title id="ov-title">Where Agent Runner runs</title>
+  <desc id="ov-desc">On one host, an application submits requests over authenticated loopback REST or MCP and can retrieve a run by ID. Agent Runner persists runs in SQLite and supervises a selected CLI. The CLI may use a provider outside the host.</desc>
+  <defs>
+    <marker id="ov-tip" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto"><path d="M0 1 11 6 0 11Z" fill="#138679"/></marker>
+    <marker id="ov-end" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto"><path d="M0 1 11 6 0 11Z" fill="#657994"/></marker>
+    <style>
+      text{font:20px system-ui,sans-serif;fill:#30445d;text-anchor:middle}
+      .title{font-weight:700;font-size:25px;fill:#12263f}.label{font-weight:600;fill:#08685f}
+      .surface{fill:none;stroke:#95a9c2}.card{fill:white;stroke:#9caec4}.accent{fill:#daf5ee;stroke:#138679;stroke-width:2}
+      .line{fill:none;stroke:#138679;stroke-width:3;marker-end:url(#ov-tip)}.side{fill:none;stroke:#657994;stroke-width:2;marker-end:url(#ov-end)}
+      @media(prefers-color-scheme:dark){.surface{stroke:#546780}.card{fill:#1b2c40;stroke:#68809b}.accent{fill:#103c3d}text{fill:#c8d8ed}.title{fill:#f4f8ff}.label{fill:#7de1d1}.line,.accent{stroke:#51c6b5}#ov-tip path{fill:#51c6b5}.side{stroke:#a3b8d1}#ov-end path{fill:#a3b8d1}}
+    </style>
+  </defs>
+  <rect class="surface" x="2" y="2" width="636" height="383" rx="16"/>
+  <text x="24" y="35" style="text-anchor:start;font-weight:600">One host · authenticated loopback</text>
+  <g class="card"><rect x="24" y="59" width="202" height="113" rx="10"/><rect x="24" y="249" width="202" height="112" rx="10"/><rect x="354" y="249" width="262" height="112" rx="10"/></g>
+  <rect class="accent" x="394" y="59" width="222" height="113" rx="10"/>
+  <text class="title" x="125" y="109">Your app</text>
+  <text x="125" y="141">Script or service</text>
+  <text class="title" x="505" y="95">Agent Runner</text>
+  <text x="505" y="126">Queue, sessions</text><text x="505" y="151">and workspaces</text>
+  <path class="line" d="M226 102H394"/><text class="label" x="310" y="88">REST or MCP</text>
+  <path class="side" d="M394 128H226"/><text x="310" y="156">ID / result</text>
+  <path class="side" d="M428 172V213H125V249"/><text x="265" y="201">Store runs</text>
+  <path class="line" d="M485 172V249"/><text class="label" x="550" y="218">Supervise</text>
+  <text class="title" x="125" y="294">SQLite</text>
+  <text x="125" y="327">Status and results</text>
+  <text class="title" x="485" y="284">One selected CLI</text>
+  <text x="485" y="315">Codex, Claude Code</text><text x="485" y="341">or OpenCode</text>
+  <path class="side" stroke-dasharray="6 5" d="M485 361V409"/>
+  <text x="333" y="441" style="text-anchor:end">May send data to a</text>
+  <rect class="card" x="354" y="409" width="262" height="50" rx="10"/>
+  <text class="title" x="485" y="442">Model provider</text>
+</svg>

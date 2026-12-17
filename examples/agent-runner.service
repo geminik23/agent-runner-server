@@ -11,7 +11,7 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=/var/lib/agent-runner
 ExecStart=/usr/local/bin/agent-runner-server --config /etc/agent-runner/config.json
 UMask=0077
-# Optional for hosts without pidfd group signaling. See README before enabling both.
+# Optional for hosts without pidfd group signaling. See docs/operations.md before enabling both.
 # Delegate=yes
 # Environment=AGENT_RUNNER_CGROUP_V2=1
 KillMode=mixed

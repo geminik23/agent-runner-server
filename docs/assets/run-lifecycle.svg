@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 492" width="620" height="492" role="img" aria-labelledby="life-title life-desc">
+  <title id="life-title">A receipt is not a result</title>
+  <desc id="life-desc">An application submits work. The runner commits the request before returning a receipt. In this example the client disconnects, the runner supervises the CLI and stores its outcome, and the client later asks for the result by run ID.</desc>
+  <defs>
+    <marker id="life-req" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto"><path fill="#138679" d="M0 1 11 6 0 11Z"/></marker>
+    <marker id="life-ret" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto"><path fill="none" stroke="#55718e" stroke-width="2" d="M1 1 11 6 1 11"/></marker>
+    <style>
+      text{font:20px system-ui,sans-serif;fill:#263e58;text-anchor:middle}.title{font-size:23px;font-weight:700}.label{fill:#08685f;font-weight:600}
+      .box{fill:white;stroke:#9caec4}.accent{fill:#daf5ee;stroke:#138679}.axis{fill:none;stroke:#92a8bd;stroke-dasharray:4 5;stroke-width:1.5}
+      .call{fill:none;stroke:#138679;stroke-width:3;marker-end:url(#life-req)}.reply{fill:none;stroke:#55718e;stroke-width:2.5;stroke-dasharray:7 4;marker-end:url(#life-ret)}
+      @media(prefers-color-scheme:dark){.box{fill:#1b2c40;stroke:#68809b}.accent{fill:#103c3d}text{fill:#dfebfa}.label{fill:#7de1d1}.call,.accent{stroke:#51c6b5}#life-req path{fill:#51c6b5}.reply,#life-ret path{stroke:#a3b8d1}}
+    </style>
+  </defs>
+
+  <rect class="box" x="14" y="14" width="122" height="48" rx="8"/>
+  <rect class="accent" x="209" y="14" width="202" height="48" rx="8"/>
+  <rect class="box" x="476" y="14" width="130" height="48" rx="8"/>
+  <text class="title" x="75" y="46">App</text>
+  <text class="title" x="310" y="46">Agent Runner</text>
+  <text class="title" x="541" y="46">CLI</text>
+  <path class="axis" d="M75 62V193M75 359V476M310 62V476M541 62V476"/>
+  <text class="label" x="192" y="92">Submit a run</text><path class="call" d="M75 104H310"/>
+  <rect class="accent" x="196" y="120" width="228" height="39" rx="7"/><text x="310" y="146">Commit to SQLite</text>
+  <text x="192" y="185">202 · Run ID R1</text><path class="reply" d="M310 193H75"/>
+  <text x="113" y="250">App can</text><text x="113" y="277">disconnect</text>
+  <text class="label" x="425" y="227">Start agent</text><path class="call" d="M310 238H541"/>
+  <text x="425" y="277">Outcome</text><path class="reply" d="M541 288H310"/>
+  <rect class="accent" x="196" y="310" width="228" height="39" rx="7"/><text x="310" y="336">Store result for R1</text>
+  <text class="label" x="192" y="386">Get result for R1</text><path class="call" d="M75 397H310"/>
+  <text x="192" y="437">Status and output</text><path class="reply" d="M310 448H75"/>
+</svg>

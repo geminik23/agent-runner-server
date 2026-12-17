@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 358" width="620" height="358" role="img" aria-labelledby="rr-title rr-desc">
+  <title id="rr-title">Recover a receipt or continue a conversation?</title>
+  <desc id="rr-desc">In one client namespace, repeating the original request with key first recovers run R1. Sending another turn with a new key and session S1 creates run R2 in the same conversation.</desc>
+  <defs>
+    <marker id="rr-tip" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="11" refY="6" orient="auto"><path d="M0 1 11 6 0 11Z" fill="#138679"/></marker>
+    <style>
+      text{font:21px system-ui,sans-serif;fill:#30445d;text-anchor:middle}.title{font-weight:700;font-size:24px;fill:#12263f}.label{font-weight:700;fill:#08685f}
+      .box{fill:white;stroke:#9caec4}.accent{fill:#daf5ee;stroke:#138679}.arrow{fill:none;stroke:#138679;stroke-width:2.5;marker-end:url(#rr-tip)}
+      @media(prefers-color-scheme:dark){.box{fill:#1b2c40;stroke:#68809b}.accent{fill:#103c3d}text{fill:#c8d8ed}.title{fill:#f4f8ff}.label{fill:#7de1d1}.arrow,.accent{stroke:#51c6b5}#rr-tip path{fill:#51c6b5}}
+    </style>
+  </defs>
+
+  <rect class="box" x="66" y="15" width="488" height="52" rx="9"/>
+  <text class="title" x="310" y="49">Key: first · Run R1 · Session S1</text>
+  <path class="arrow" d="M310 67V88H156V111"/><path class="arrow" d="M310 88H464V111"/>
+  <rect class="box" x="15" y="111" width="282" height="103" rx="9"/>
+  <rect class="box" x="323" y="111" width="282" height="103" rx="9"/>
+  <text class="title" x="156" y="144">Replay</text><text x="156" y="174">Same request</text><text x="156" y="199">Same key: first</text>
+  <text class="title" x="464" y="144">Resume</text><text x="464" y="174">Next turn in S1</text><text x="464" y="199">New key: next</text>
+  <path class="arrow" d="M156 214V254"/><path class="arrow" d="M464 214V254"/>
+  <rect class="accent" x="15" y="254" width="282" height="87" rx="9"/>
+  <rect class="accent" x="323" y="254" width="282" height="87" rx="9"/>
+  <text class="label" x="156" y="287">R1 · Session S1</text><text x="156" y="320">Original receipt</text>
+  <text class="label" x="464" y="287">R2 · Session S1</text><text x="464" y="320">New execution request</text>
+</svg>
