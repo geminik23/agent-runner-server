@@ -111,14 +111,21 @@ fn check_access(
         if !selected.contains(&entry.id) {
             continue;
         }
-        let (path, managed) = match &entry.location {
-            WorkspaceLocation::Existing { path } => (path, false),
-            WorkspaceLocation::Managed { root, .. } => (root, true),
+        let (path, managed, prepared) = match &entry.location {
+            WorkspaceLocation::Existing { path } => (path, false, false),
+            WorkspaceLocation::Managed { root, .. } => (root, true, false),
+            WorkspaceLocation::Prepared { root, .. } => (root, false, true),
         };
-        let (status, reason) = if !accessible(path, if managed { write } else { read }) {
+        let (status, reason) = if !accessible(path, if managed || prepared { write } else { read })
+        {
             ("failed", "workspace_access_denied")
-        } else if !path.canonicalize().is_ok_and(|p| cli.workspace_allowed(&p)) {
+        } else if !path.canonicalize().is_ok_and(|p| {
+            (prepared || crate::workspace::prepared::reject_reserved_tree(&p).is_ok())
+                && cli.workspace_allowed(&p)
+        }) {
             ("failed", "unsupported_workspace_configuration")
+        } else if prepared {
+            ("skipped", "prepared_child_not_checked")
         } else if managed {
             // Only the root exists before a managed session is materialized.
             ("skipped", "managed_session_not_checked")
@@ -280,20 +287,30 @@ pub async fn inspect_with_storage(
     }
     if storage {
         let check = || {
-            let mut store = crate::storage::SqliteStore::diagnostic_snapshot(&common.database)?;
+            let registry = common
+                .workspaces
+                .map(|config| super::WorkspaceRegistry::prepare(config, Path::new(".")))
+                .transpose()
+                .map_err(|_| "owner_unverified")?;
+            let mut store = crate::storage::SqliteStore::diagnostic_snapshot(
+                &common.database,
+                registry.as_ref(),
+            )?;
             store
                 .configure_inputs(common.inputs)
                 .map_err(|_| "input_policy_unverified")?;
             store
                 .verify_capacity(&common.capacity)
                 .map_err(|_| "capacity_binding_mismatch")?;
-            if let Some(config) = common.workspaces {
+            if let Some(registry) = registry {
                 if backends.len() != selected_count {
                     return Err("owner_unverified");
                 }
                 let states =
                     crate::application::owned_states(&backends).map_err(|_| "owner_unverified")?;
-                let registry = super::WorkspaceRegistry::prepare(config, Path::new("."))
+                #[cfg(target_os = "linux")]
+                registry
+                    .check_paths(&common.database, &states)
                     .map_err(|_| "owner_unverified")?;
                 registry.inspect_storage(&common.database, &states, &store)?;
             } else if store
@@ -311,6 +328,7 @@ pub async fn inspect_with_storage(
                     "database_incompatible"
                     | "owner_mismatch"
                     | "journal_mismatch"
+                    | "workspace_in_use"
                     | "capacity_binding_mismatch" => "failed",
                     _ => "unknown",
                 };

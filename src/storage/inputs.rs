@@ -54,17 +54,29 @@ fn checked<'a>(
     Ok(p)
 }
 impl SqliteStore {
-    pub(crate) fn configure_inputs(
-        &mut self,
-        policy: Option<InputPolicy>,
-    ) -> Result<(), StorageError> {
+    pub(crate) fn verify_inputs(&self, policy: Option<&InputPolicy>) -> Result<(), StorageError> {
+        if !self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         let mut query = self
             .connection
             .prepare("SELECT DISTINCT key_id,normalization FROM input_retention LIMIT 2")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            checked(policy.as_ref(), &row.get::<_, Vec<u8>>(0)?, row.get(1)?)?;
+            checked(policy, &row.get::<_, Vec<u8>>(0)?, row.get(1)?)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn configure_inputs(
+        &mut self,
+        policy: Option<InputPolicy>,
+    ) -> Result<(), StorageError> {
+        self.verify_inputs(policy.as_ref())?;
         self.input_policy = policy;
         Ok(())
     }

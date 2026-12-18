@@ -648,10 +648,13 @@ impl CliBackend {
             return Some(Err(()));
         };
         let directory = workspace.clone();
-        let opened = tokio::select! {
-            _ = cancellation.cancelled() => return None,
-            result = tokio::task::spawn_blocking(move || open_pinned_directory(&directory)) => result.ok().and_then(Result::ok),
-        };
+        let opened = tokio::task::spawn_blocking(move || open_pinned_directory(&directory))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if cancellation.is_cancelled() {
+            return None;
+        }
         let Some(opened) = opened else {
             return Some(Err(()));
         };
@@ -804,10 +807,12 @@ impl CliBackend {
             );
         let directory_path = directory.path.clone();
         let workspace = directory.clone();
-        let opened = tokio::select! {
-            _ = cancellation.cancelled() => None,
-            result = tokio::task::spawn_blocking(move || open_pinned_directory(&directory)) => result.ok().and_then(Result::ok),
-        };
+        // A cancelled select would detach the filesystem task and report settled cleanup too early.
+        let opened = tokio::task::spawn_blocking(move || open_pinned_directory(&directory))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|_| !cancellation.is_cancelled());
         let Some(opened) = opened else {
             return fail(
                 "workspace_unavailable",
@@ -823,10 +828,12 @@ impl CliBackend {
                 .as_ref()
                 .map(|directory| directory.path.clone());
             let entries = self.forbidden_workspace_entries.clone();
-            let safe = tokio::select! {
-                _ = cancellation.cancelled() => false,
-                result = tokio::task::spawn_blocking(move || no_forbidden_workspace_entries(&path, state.as_deref(), &entries)) => result.unwrap_or(false),
-            };
+            let safe = tokio::task::spawn_blocking(move || {
+                no_forbidden_workspace_entries(&path, state.as_deref(), &entries)
+            })
+            .await
+            .unwrap_or(false)
+                && !cancellation.is_cancelled();
             if !safe {
                 return fail(
                     "unsupported_workspace_configuration",

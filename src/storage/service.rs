@@ -314,6 +314,8 @@ impl SqliteStore {
             resume_session_id.is_some(),
             admission.workspace.as_ref(),
         )?;
+        #[cfg(target_os = "linux")]
+        super::prepared::pin(&tx, &self.prepared, admission, &run_id)?;
         if let Some(retention_ms) = admission.retention_ms {
             if retention_ms <= 0 {
                 return Err(StorageError::InvalidInput("retention"));
@@ -1418,6 +1420,18 @@ fn finish_tx(
     if !workspace_uncertain {
         tx.execute(
             "INSERT INTO workspace_settlements(owner_id,client_id,run_id) SELECT owner_id,client_id,run_id FROM run_workspaces WHERE owner_id=?1 AND client_id=?2 AND run_id=?3 ON CONFLICT(owner_id,client_id,run_id) DO NOTHING",
+            params![namespace.owner_id, namespace.client_id, run_id],
+        )?;
+    }
+    // A waiting job has no worker to acknowledge its directory after cancel or expiry.
+    if state == "queued"
+        && !spawn
+        && !workspace_uncertain
+        && tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?
+            == super::sqlite::SCHEMA_VERSION
+    {
+        tx.execute(
+            "UPDATE prepared_runs SET settled=1 WHERE owner_id=?1 AND client_id=?2 AND run_id=?3",
             params![namespace.owner_id, namespace.client_id, run_id],
         )?;
     }

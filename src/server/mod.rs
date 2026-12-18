@@ -178,6 +178,14 @@ impl Server {
                 return Err(ServerError::Bind);
             }
         };
+        Self::from_listener(listener, service, limits)
+    }
+
+    fn from_listener(
+        listener: TcpListener,
+        service: RunService,
+        limits: ServerLimits,
+    ) -> Result<Self, ServerError> {
         let address = listener.local_addr().map_err(|_| ServerError::Bind)?;
         let transport_stop = CancellationToken::new();
         let shared = Arc::new(Shared {
@@ -956,6 +964,27 @@ async fn rest(State(shared): State<Arc<Shared>>, request: Request) -> Response {
         {
             Ok(value) => json_response(StatusCode::OK, &value),
             Err(e) => response(e.into()),
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if let ["", "v1", "workspaces", rest @ ..] = path.as_slice() {
+        if request.uri().query().is_some() {
+            return response(ApiError::invalid());
+        }
+        use crate::application::WorkspaceAction;
+        let action = match (method, rest) {
+            (&Method::POST, []) => WorkspaceAction::Register,
+            (&Method::GET, [id]) => WorkspaceAction::Status((*id).to_owned()),
+            (&Method::POST, [id, "release"]) => WorkspaceAction::Release((*id).to_owned()),
+            _ => return response(ApiError::new(StatusCode::NOT_FOUND, "not_found")),
+        };
+        return match shared
+            .handle
+            .workspace_operation(&principal.client, action, body)
+            .await
+        {
+            Ok(value) => json_response(StatusCode::OK, &value),
+            Err(error) => response(error.into()),
         };
     }
     let (name, args) = match (method, path.as_slice()) {

@@ -116,6 +116,8 @@ struct ClientSettings {
     scopes: Vec<Scope>,
     profiles: Vec<String>,
     #[serde(default)]
+    managed_workspace_ids: Vec<String>,
+    #[serde(default)]
     destinations: Vec<String>,
     #[serde(default)]
     reconciliation_destinations: Vec<String>,
@@ -364,6 +366,18 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
         .clients
         .into_iter()
         .map(|c| {
+            #[cfg(target_os = "linux")]
+            for id in &c.managed_workspace_ids {
+                let policy = workspaces
+                    .as_ref()
+                    .and_then(|cfg| cfg.entries.iter().find(|entry| entry.id == *id));
+                if !matches!(policy.map(|entry| &entry.location),
+                    Some(crate::workspace::WorkspaceLocation::Prepared {owner_id,client_id,..})
+                    if *owner_id == c.owner_id && *client_id == c.client_id)
+                {
+                    return Err("invalid_workspace_grant");
+                }
+            }
             let secret = read_secret(&root.join(c.secret_file))?;
             if inputs.as_ref().is_some_and(|p| {
                 bool::from(subtle::ConstantTimeEq::ct_eq(
@@ -384,6 +398,7 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
                 c.profiles,
             )
             .with_generation(c.generation)
+            .with_managed_workspace_ids(c.managed_workspace_ids)
             .with_destinations(c.destinations)
             .with_reconciliation_destinations(c.reconciliation_destinations))
         })
@@ -511,6 +526,41 @@ impl PreparedServer {
             .collect::<Result<_, _>>()?;
         Ok(Self { common, profiles })
     }
+    /// Upgrades a stopped, previously initialized database after checking its configured owner and keys.
+    pub fn migrate_to_v2(self) -> Result<(), ServerError> {
+        self.migrate_stopped().map_err(ServerError::Service)
+    }
+
+    fn migrate_stopped(self) -> Result<(), crate::application::ServiceError> {
+        use crate::{
+            application::{ServiceError, lock_database_file, owned_states},
+            storage::SqliteStore,
+        };
+        let (guard, path) = lock_database_file(&self.common.database, false)?;
+        let registry = self
+            .common
+            .workspaces
+            .map(|config| WorkspaceRegistry::prepare(config, Path::new(".")))
+            .transpose()?;
+        let mut store = SqliteStore::open_read_only(&path, registry.as_ref())?;
+        store.configure_inputs(self.common.inputs)?;
+        store.verify_capacity(&self.common.capacity)?;
+        if let Some(registry) = registry {
+            let states = owned_states(&self.profiles)?;
+            #[cfg(target_os = "linux")]
+            registry.check_paths(&path, &states)?;
+            registry
+                .inspect_storage(&path, &states, &store)
+                .map_err(|_| ServiceError::InvalidConfiguration)?;
+        } else if store.has_unsettled_workspace_jobs()? {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+        drop(store);
+        SqliteStore::migrate_v2(&path)?;
+        guard.release()?;
+        Ok(())
+    }
+
     /// Opens offline maintenance over the configured database with the daemon's exclusive locks.
     pub fn maintenance(self) -> Result<crate::maintenance::Maintenance, ServerError> {
         crate::maintenance::Maintenance::open(
@@ -521,6 +571,14 @@ impl PreparedServer {
         .map_err(ServerError::Service)
     }
     pub async fn start(self) -> Result<Server, ServerError> {
+        // load_common already validated the address, transport limits and response budget.
+        // Keep the actual socket, not a racy availability probe, before enrolling any roots.
+        if super::unsafe_sdk_logging_enabled() {
+            return Err(ServerError::InvalidConfiguration);
+        }
+        let listener = tokio::net::TcpListener::bind(self.common.listen)
+            .await
+            .map_err(|_| ServerError::Bind)?;
         let service = RunService::open_with_policies(
             self.common.database,
             self.common.access,
@@ -536,7 +594,7 @@ impl PreparedServer {
         )
         .await
         .map_err(ServerError::Service)?;
-        Server::bind(self.common.listen, service, self.common.transport).await
+        Server::from_listener(listener, service, self.common.transport)
     }
 }
 fn read_secret(path: &Path) -> Result<Zeroizing<[u8; 32]>, &'static str> {

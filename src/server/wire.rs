@@ -126,6 +126,19 @@ impl From<StorageError> for ApiError {
                 Self::new(StatusCode::TOO_MANY_REQUESTS, "delivery_quota")
             }
             StorageError::QueueFull => Self::new(StatusCode::TOO_MANY_REQUESTS, "queue_full"),
+            StorageError::WorkspaceCapacity => {
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "workspace_capacity")
+            }
+            StorageError::WorkspaceHistoryCapacity => {
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "workspace_history_capacity")
+            }
+            StorageError::WorkspaceInUse => Self::new(StatusCode::CONFLICT, "workspace_in_use"),
+            StorageError::WorkspaceReleased => {
+                Self::new(StatusCode::CONFLICT, "workspace_released")
+            }
+            StorageError::WorkspaceUnverified => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "workspace_unverified")
+            }
             StorageError::InvalidInput("result limit" | "event limit" | "metadata limit") => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "stored_data_limit")
             }
@@ -297,6 +310,7 @@ pub(crate) fn schema(name: &str, max_skill_page: usize) -> Value {
         "agents_start" => {
             json!({"type":"object","required":["profile_id","workspace_id","input","idempotency_key"],"additionalProperties":false,"properties":{
                 "profile_id":{"type":"string"},"workspace_id":{"type":"string"},"idempotency_key":{"type":"string"},
+                                "workspace_ref":{"type":"string","description":"Required only for an externally prepared workspace. Use the original reference for resume."},
                 "native_output":{"type":"boolean","description":"Required only for a dedicated native profile with an identical operator-defined result_schema. No text fallback."},
                 "result_schema":{"type":"object","description":"Post-run validation: one type per node. object: properties, required, boolean additionalProperties; array: items, minItems, maxItems; string: enum (1-128 distinct strings), minLength, maxLength in Unicode scalars; number or integer: minimum, maximum; boolean or null. Limits: depth 12, 128 nodes, 262144 output bytes. Unsupported keywords are rejected."},
                 "skills":{"description":"When omitted, use defaults. When present, replace defaults with exactly this ordered list; an empty list selects no skills. Nonempty selection requires SkillRead.","type":"array","maxItems":32,"items":{"type":"object","required":["skill_id","version"],"additionalProperties":false,"properties":{"skill_id":{"type":"string"},"version":{"type":"string"}}}},

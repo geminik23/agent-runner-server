@@ -14,10 +14,11 @@ use tokio_util::sync::CancellationToken;
 const USAGE: &str = "usage:
   agent-runner-server --config <path>
   agent-runner-server --config <path> doctor [--profile <id>] [--json] [--probe] [--storage]
+  agent-runner-server --config <path> migrate --to 2
   agent-runner-server --config <path> quarantine list
   agent-runner-server --config <path> quarantine release <run_id> --confirm-no-cli-process [--owner <id> --client <id>]
 
-quarantine commands need the daemon to be stopped; they take the same locks as the daemon.";
+migrate and quarantine require a stopped daemon. Back up the installation before migration.";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -54,6 +55,18 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
+    if rest == ["migrate", "--to", "2"] {
+        return match PreparedServer::load(path).and_then(PreparedServer::migrate_to_v2) {
+            Ok(()) => {
+                println!("database schema: 2");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{}", describe(&error));
+                ExitCode::FAILURE
+            }
+        };
+    }
     match quarantine(path, &rest) {
         Ok(code) => code,
         Err(error) => {

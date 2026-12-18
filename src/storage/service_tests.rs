@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::json;
 
-fn admission(key: &str) -> ServiceAdmission {
+pub(super) fn admission(key: &str) -> ServiceAdmission {
     ServiceAdmission {
         namespace: Namespace {
             owner_id: "owner".into(),
@@ -51,7 +51,7 @@ fn admission(key: &str) -> ServiceAdmission {
     }
 }
 
-fn success() -> Candidate {
+pub(super) fn success() -> Candidate {
     Candidate {
         facts: Default::default(),
         state: TerminalState::Succeeded,
@@ -1757,7 +1757,10 @@ fn workspace_admission(
 }
 
 #[cfg(target_os = "linux")]
-fn finish_before_launch(store: &mut SqliteStore, job: &crate::storage::service::ClaimedJob) {
+pub(super) fn finish_before_launch(
+    store: &mut SqliteStore,
+    job: &crate::storage::service::ClaimedJob,
+) {
     store
         .service_finish(
             job,
@@ -1853,6 +1856,59 @@ fn restarted_uncertain_workspace_blocks_a_different_alias() {
         )
         .unwrap();
     assert!(held && uncertain);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepared_transition_checks_physical_reservations_across_namespaces() {
+    use crate::workspace::Directory;
+    for queued in [true, false] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let registry = workspace_registry(root);
+        use std::os::unix::fs::PermissionsExt;
+        let mut store = SqliteStore::open(root.join("db")).unwrap();
+        let first = workspace_admission("legacy", "read_a", &registry);
+        store.service_admit(&first).unwrap();
+        if !queued {
+            let job = store.service_claim(1000).unwrap().unwrap();
+            store.service_launch(&job, 1001).unwrap();
+            store.service_recover(1002).unwrap();
+        }
+        let mut attach = |name: &str| {
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            store.enroll_prepared(
+                std::iter::once(&(
+                    super::prepared::Policy {
+                        id: "new".into(),
+                        revision: "v1".into(),
+                        namespace: Namespace {
+                            owner_id: "different".into(),
+                            client_id: "other".into(),
+                        },
+                        max_active: 1,
+                        max_history: 3,
+                    },
+                    Directory::inspect(&root.join(name)).unwrap(),
+                )),
+                &registry.ownership_directory,
+            )
+        };
+        for path in ["a", "a/sub"] {
+            assert!(
+                matches!(attach(path), Err(StorageError::WorkspaceInUse)),
+                "{path}"
+            );
+        }
+        std::fs::rename(root.join("a"), root.join("renamed")).unwrap();
+        assert!(matches!(
+            attach("renamed/sub"),
+            Err(StorageError::WorkspaceInUse)
+        ));
+        std::fs::create_dir(root.join("a0")).unwrap();
+        attach("a0").unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2153,7 +2209,7 @@ fn bounded_journal_checkpoints_preserve_database_rollback_detection() {
     drop(owner);
     drop(store);
     std::fs::write(&path, before).unwrap();
-    let store = SqliteStore::open_read_only(&path).unwrap();
+    let store = SqliteStore::open_read_only(&path, None).unwrap();
     let owner = registry.acquire_owner(&path, &[], &store).unwrap();
     assert!(owner.verify(&store).is_err());
 }
@@ -2291,7 +2347,7 @@ fn rejected_old_database_preserves_checkpoint_recovery_intent() {
     drop(store);
     let correct_database = std::fs::read(&path).unwrap();
     std::fs::write(&path, old_database).unwrap();
-    let readonly = SqliteStore::open_read_only(&path).unwrap();
+    let readonly = SqliteStore::open_read_only(&path, None).unwrap();
     assert!(registry.acquire_owner(&path, &[], &readonly).is_err());
     assert!(temp.path().join("owner/runner-journal.intent").exists());
     drop(readonly);
@@ -2381,6 +2437,66 @@ fn finish_bound_with(
     };
     store.service_finish(&job, &candidate, 1_002, 1024).unwrap();
     job.session_id
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepared_transition_keeps_session_only_maintenance_possible() {
+    use crate::workspace::Directory;
+    let dir = tempdir().unwrap();
+    let registry = workspace_registry(dir.path());
+    let mut store = SqliteStore::open(dir.path().join("db")).unwrap();
+    let input = workspace_admission("failed", "sub_a", &registry);
+    let AdmissionOutcome::Accepted(run) = store.service_admit(&input).unwrap() else {
+        panic!()
+    };
+    let job = store.service_claim(1000).unwrap().unwrap();
+    store.service_launch(&job, 1001).unwrap();
+    let native = SessionRef {
+        runtime: "dummy".into(),
+        state_realm: "dummy".into(),
+        native_id: "failed".into(),
+    };
+    store
+        .service_event(&job, "run.session", b"{}", Some(&native), 8)
+        .unwrap();
+    store
+        .service_finish(
+            &job,
+            &Candidate {
+                state: TerminalState::Failed,
+                disposition: SessionDisposition::Uncertain,
+                ..success()
+            },
+            1002,
+            1024,
+        )
+        .unwrap();
+    assert_eq!(
+        store.quarantine_summary().unwrap().counts["session_only"],
+        1
+    );
+    let parent = Directory::inspect(&dir.path().join("a")).unwrap();
+    assert!(matches!(
+        super::prepared::check_transition(&store.connection, &parent),
+        Err(StorageError::WorkspaceInUse)
+    ));
+    super::prepared::check_transition(
+        &store.connection,
+        &Directory::inspect(&dir.path().join("b")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store
+            .settle_session(
+                &input.namespace,
+                &run.run_id,
+                CleanupState::Settled,
+                SessionDisposition::Reusable
+            )
+            .unwrap()
+    );
+    super::prepared::check_transition(&store.connection, &parent).unwrap();
 }
 
 #[test]
@@ -2483,6 +2599,67 @@ fn input_policy(ms: Option<i64>) -> super::inputs::InputPolicy {
         key: zeroize::Zeroizing::new([37; 32]),
         retention_ms: ms,
     }
+}
+
+#[test]
+fn migration_preserves_expired_input_replay_and_session_identity() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("v1.sqlite");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(&include_str!("../../migrations/0001_initial.sql").replace("\r\n", "\n"))
+        .unwrap();
+    old.execute_batch("PRAGMA application_id=0x41525331; PRAGMA user_version=1;")
+        .unwrap();
+    drop(old);
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(Some(10)))).unwrap();
+    let mut request = admission("before");
+    db.service_admit(&request).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    db.service_launch(&job, 1001).unwrap();
+    db.service_event(
+        &job,
+        "run.session",
+        b"{}",
+        Some(&SessionRef {
+            runtime: "dummy".into(),
+            state_realm: "dummy".into(),
+            native_id: "native".into(),
+        }),
+        8,
+    )
+    .unwrap();
+    db.service_finish(&job, &success(), 1003, 1024).unwrap();
+    db.run_retention_maintenance(1013).unwrap();
+    assert!(
+        db.connection
+            .query_row("SELECT purged FROM input_retention", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap()
+    );
+    assert_eq!(
+        db.connection
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(db);
+    SqliteStore::migrate_v2(&path).unwrap();
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(None))).unwrap();
+    assert!(
+        matches!(db.service_admit(&request), Ok(AdmissionOutcome::Existing(run)) if run.run_id == job.run_id)
+    );
+    request.normalized_request.push(1);
+    assert!(matches!(
+        db.service_admit(&request),
+        Err(StorageError::IdempotencyConflict)
+    ));
+    let mut resume = admission("after");
+    resume.resume_session_id = Some(job.session_id.clone());
+    assert!(
+        matches!(db.service_admit(&resume), Ok(AdmissionOutcome::Accepted(run)) if run.session_id == Some(job.session_id))
+    );
 }
 
 #[test]

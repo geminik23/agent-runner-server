@@ -22,7 +22,7 @@ agent-runner-server --config config.json doctor --profile codex --probe
 
 The default checks validate shared settings, secret files and the selected profiles. For CLI profiles, the supervisor checks basic and process-group signaling against its own child before `exec`. It does not run the configured helper or CLI. A dummy-only selection skips that check. `--profile` limits installation checks, not shared JSON, registration or workspace validation. A passing selection does not make a different broken profile startable.
 
-Each selected CLI profile checks its existing workspaces and managed roots for forbidden entries along the ancestor chain. For example, a personal `.codex` above a workspace is not exempt when `CODEX_HOME` points elsewhere. Use a workspace outside the conflicting tree rather than deleting personal configuration. `managed_session_not_checked` means only the root could be checked. The runner rechecks the actual directory before launch.
+Each selected CLI profile checks its existing workspaces and managed roots for forbidden entries along the ancestor chain. For example, a personal `.codex` above a workspace is not exempt when `CODEX_HOME` points elsewhere. Use a workspace outside the conflicting tree rather than deleting personal configuration. `managed_session_not_checked` and `prepared_child_not_checked` mean the profile check covered the root, not an individual session or externally prepared child. The runner rechecks the actual directory before launch.
 
 `--probe` additionally runs the trusted helper and CLI version checks under the configured process limits. Only `version.args: ["--version"]` is accepted by this diagnostic. It sends no prompt. A version match does not verify login, model access, database ownership or a future launch. A third-party executable can have its own side effects.
 
@@ -52,6 +52,7 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 | `database_incompatible` / `input_policy_unverified` | Database lineage, stored schema, digest key and normalization version |
 | `invalid_resource_group` / `unknown_resource_group` / `invalid_queue_timeout` | Group IDs and references, positive limits and deadline range |
 | `capacity_binding_mismatch` | `--storage` could not confirm the persisted assignments against the configuration. Restore the original mapping and check outstanding work. |
+| `workspace_in_use` | The proposed root overlaps earlier work. [Settle it under the previous configuration](#changing-workspace-policies) before retrying. |
 | `owner_mismatch` / `owner_missing` | Database and native state paths, devices and inodes; preserve the original installation |
 | `database_sidecar_unverified` / `checkpoint_unverified` / `journal_pending` | A stopped, consistent snapshot cannot be established; use the matching build and recovery procedure |
 
@@ -60,6 +61,16 @@ Exit status is 0 when the requested checks pass and 1 for failure, an unknown re
 The daemon and offline maintenance take the same exclusive locks. If the database or execution state is locked, check for a running or stopping daemon and any maintenance command using the same database, ownership directory or native state. The message does not identify the holder. Wait for shutdown to finish and never delete ownership records or journals to bypass a conflict.
 
 A successful shutdown releases the instance locks, not quarantined resources. If `quarantine release` reports that the release was applied but lock cleanup failed, the change was not rolled back. Check for other owners and inspect `quarantine list` before deciding what to do next.
+
+## Changing workspace policies
+
+Register new jobs under the same prepared root. Releasing the last child does **not** release the root. To switch a tree from `existing` or `managed` to `prepared`:
+
+1. Stop new submissions to that tree. Finish or cancel outstanding runs and check their cleanup. Stop the daemon and resolve any [quarantine](#failures-cancellation-and-quarantine) with the original configuration, including sessions that still need that configuration for maintenance.
+2. Use a [version 2 database](#database-compatibility). Replace the old entry rather than configuring both policies at once. With writers stopped, run `doctor --storage` against the proposed configuration. On `workspace_in_use`, return to the old configuration, settle the affected work and retry. Do not move a reserved directory to work around a conflict.
+3. Start the daemon. Only startup enrolls new roots; `quarantine list` can reconcile existing records but does not enroll new policies. A rejected digest key or a busy listener does not enroll roots.
+
+New roots commit together. Before the database commit, a failed attempt may leave a `.agent-runner-claim` and an initial witness, but the previous configuration remains usable. After commit, **keep the new policies** even if startup was interrupted before the listener served requests. Retry with the same installation, root paths, policy IDs and namespaces to finish publication. If evidence is incomplete or inconsistent, preserve it and verify the matching backup rather than deleting files. A read-only diagnostic cannot finish a pending claim.
 
 ## Failures, cancellation and quarantine
 
@@ -122,6 +133,18 @@ Native group signaling still takes precedence. Only an explicit opt-in, a succes
 
 ## Database compatibility
 
-The server initializes an empty database with the [initial schema](../migrations/0001_initial.sql) (`application_id=0x41525331`, `user_version=1`). An existing database must match both identifiers and the schema definitions. A development database can be incompatible even if it reports version 1. The server rejects incompatible databases without migrating or resetting them.
+The server initializes an empty database with the [initial schema](../migrations/0001_initial.sql) and [version 2 additions](../migrations/0002_prepared_workspaces.sql) (`application_id=0x41525331`, `user_version=2`). Existing supported version 1 databases continue to work **without automatic migration**. Both versions must match their exact schema definitions. A development database can be incompatible even if it reports version 1. The JSON configuration still uses `schema_version: 1`.
+
+**Older binaries that only support version 1 cannot open version 2.** To upgrade an existing installation, stop the daemon and all other writers, preserve a consistent backup of the installation described below, and use the original configuration and service account. Run these commands with the new binary:
+
+```sh
+agent-runner-server --config config.json doctor --storage
+agent-runner-server --config config.json migrate --to 2
+agent-runner-server --config config.json doctor --storage
+```
+
+Proceed only after a successful storage check. The migration takes the daemon's database lock, requires an existing supported database and commits the schema and version together. A repeat on a matching version 2 database is a no-op. If interrupted, keep the database and sidecars together, verify the stopped installation and retry only after recovery. There is no in-place downgrade. To enable [prepared workspaces](configuration.md#externally-prepared-directories), migrate using the original configuration before adding the prepared policy.
+
+Keep the root's `.agent-runner-prepared`, `.agent-runner-current` and any `.agent-runner-claim` or `.agent-runner-next` together with the matching database and ownership records. Never remove these files to force registration. A missing policy, changed identity or unmatched recovery record can prevent startup. Use the [configuration matching the committed roots](#changing-workspace-policies). An interrupted update may need a normal restart to reconcile staging; `doctor --storage` does not repair it. Neither the witness nor a reservation detects a simultaneous rollback of the entire installation. Keep different installations' trees disjoint; the runner does not coordinate unrelated processes or scan other installations for parent directories. Quarantine maintenance resolves the registered child, not the full parent. It does not replace explicit workspace release.
 
 For a fresh setup, use a separate database, ownership directory and independently provisioned CLI state. Do not change SQLite headers or remove ownership records to force a reset. Preserve the original database, workspace and native-state ownership records, journals and any request digest key together. Use the matching earlier build for older data; rolling back only the database can lose launch history.

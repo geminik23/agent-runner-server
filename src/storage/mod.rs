@@ -8,6 +8,8 @@ pub(crate) mod hooks;
 pub(crate) mod inbox;
 pub(crate) mod inputs;
 mod observations;
+#[cfg(target_os = "linux")]
+pub(crate) mod prepared;
 mod quarantine;
 mod queries;
 mod retention;

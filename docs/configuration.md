@@ -17,6 +17,7 @@ Supply at least one entry in each of `clients` and `profiles`.
 | `owner_id`, `client_id` | Together define the namespace for runs, sessions and idempotency keys. Use distinct namespaces for unrelated clients. |
 | `scopes` | Grant only the [operations](api.md#operation-reference) the client needs. `operations_read` is a separate operator grant. |
 | `profiles` | IDs of approved execution profiles. A request selects a profile and one of its granted workspace IDs, not a command or filesystem path. |
+| `managed_workspace_ids` | Optional list of prepared policy IDs this credential may manage. Requires `workspace_manage` and a matching owner/client namespace. Separate from the profile's execution grants. |
 | `destinations`, `reconciliation_destinations` | Optional grants for completion delivery and explicit reconciliation, respectively. |
 
 Each profile has `profile_id`, `revision`, `workspaces`, `max_input_bytes` and exactly one of `scenario` or `cli`. Change the revision when changing the definition. A CLI profile may also define [native structured output](api.md#selecting-an-output-contract). Dummy scenarios are `success`, `delayed-success`, `structured-success`, `warning`, `mixed-warnings`, `partial-warnings`, `incomplete` and `failure`.
@@ -38,6 +39,36 @@ The dummy example uses a logical `scratch` ID without a registry. For CLI execut
 ```
 
 `existing` uses the directory you prepared. `managed` allocates a directory per session under a private root; `max_sessions` limits that allocation, not worker concurrency. CLI access is currently `exclusive`. Overlapping directories cannot be used concurrently even if registered under different IDs. An unrelated workspace can proceed if other limits allow it. Preserve ownership records and journals across restarts.
+
+### Externally prepared directories
+
+Use `prepared` on Linux to run in directories created **after startup**, without restarting or editing the configuration per job. Use an ordinary service-account-owned parent such as `jobs` (0700 or 0755; no group/other write). It needs no separate mount, administrator privileges or Git repository. Keep `owner` private (0700). The database, ownership directory, native state, static workspaces and other prepared roots must not overlap the prepared tree. Sibling directories on one filesystem work. Use a supported [v2 database](operations.md#database-compatibility).
+
+Add this entry to `workspaces.entries`:
+
+```json
+{
+  "id": "analysis",
+  "revision": "policy1",
+  "access": "exclusive",
+  "location": {
+    "kind": "prepared",
+    "root": "jobs",
+    "owner_id": "owner",
+    "client_id": "client",
+    "max_active": 8,
+    "max_history": 36500
+  }
+}
+```
+
+Grant `analysis` in the execution profile's `workspaces`. Give the preparer `workspace_manage` and `"managed_workspace_ids": ["analysis"]`. Both roles may use the same credential or separate credentials in the configured namespace. A management-only client can use `"profiles": []`. Management alone grants no run permission. A reference is not a credential.
+
+The daemon enrolls new roots together during startup, before the first registration. A root stays bound to its installation even with no active children. For routine jobs, keep the policy and register a new child name. Before switching an existing tree to `prepared`, follow [the transition checks](operations.md#changing-workspace-policies).
+
+Choose `1 <= max_active <= max_history <= 1000000`. A release frees an active slot but retains the key, name and reference for safe retries. Never reuse a directory name under the same policy. Size the history limit for the lifetime of the policy; raise it before it fills. There is no automatic eviction. A policy revision change prevents new execution of previous registrations but still allows authorized inspection and release. Do not reassign the root or namespace to a different installation.
+
+See the [register, run and release example](api.md#prepared-workspaces). For Rust callers, account for the new `WorkspaceLocation::Prepared` (Linux), `Scope::WorkspaceManage` and workspace storage errors in exhaustive matches. Use `ClientRegistration::with_managed_workspace_ids` for management grants and `RunHandle::start` for resolution; `authorize_start` alone cannot validate a dynamic reference.
 
 ## Request and execution budgets
 
