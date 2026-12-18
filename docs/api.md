@@ -92,6 +92,19 @@ A reservation from a previous workspace policy can block registration, execution
 
 Busy requests fail without cancelling work or scheduling a later release. Only `state: released` confirms handback. Repeating the release is safe even after external removal. The runner does not delete files, native history or past receipts. The preparer decides whether to keep the files and checks for other users before disposal.
 
+### Try the Python caller
+
+From a Linux checkout containing [the Python example](../examples/prepared_workspace.py) and [Dummy settings](../examples/configs/dummy.json), use Python 3.9+ and the 0.2.0 server. The example was added after the 0.2.0 release; it is not in that archive. You do not need a model account, an SDK or an existing daemon.
+
+```sh
+cargo build --locked --bin agent-runner-server
+python3 examples/prepared_workspace.py --server target/debug/agent-runner-server
+```
+
+If the server is on `PATH`, skip the build and run `python3 examples/prepared_workspace.py`. With a custom target directory, pass the actual binary path. Building may download dependencies. The example itself only uses an ephemeral IPv4 loopback port, a private directory under `/tmp`, a generated credential and a new database. It starts a real server twice and uses one credential for both roles. Dummy returns scripted text; it does **not** read the incident file or demonstrate model recall.
+
+Look for `Replay after restart: same run`, then `Resume: new run, same session`. The caller waits for settlement, confirms release, removes its own child and recovers the first receipt. The final `409 workspace_released` is expected: a new turn is no longer allowed. On success the example removes its disposable installation. On failure it reports the private directory for inspection. Do not share its secret or database. A new invocation creates a separate demo, not a retry of an uncertain request.
+
 ## Reading an outcome
 
 Poll `GET /v1/runs/{run_id}` with a bounded wait. `queued`, `preparing` and `running` are nonterminal. Stop at `succeeded`, `failed`, `cancelled`, `timed_out` or `interrupted`. A successful execution does not establish that an answer is correct or an external action succeeded.

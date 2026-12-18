@@ -9,6 +9,7 @@
 | Choose credentials, directories, limits or retention | [Configuration](configuration.md) |
 | Submit work and interpret the outcome | [REST and MCP](api.md) |
 | Decide whether to resend a request or continue a conversation | [Replay vs. resume](api.md#replay-vs-resume) |
+| Run a Python caller against a disposable prepared workspace | [Register, resume and release](api.md#try-the-python-caller) |
 | Run a service or check Linux compatibility | [Operations](operations.md) |
 | Diagnose a refusal or clean up after an interruption | [Diagnostics](operations.md#check-a-local-configuration) · [Recovery](operations.md#failures-cancellation-and-quarantine) |
 
