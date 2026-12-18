@@ -88,6 +88,8 @@ The CLI starts in `jobs/incident-42`, not `jobs`. Keep both IDs on [resume](#rep
 {"confirm_end_sessions":true}
 ```
 
+A reservation from a previous workspace policy can block registration, execution or release even if there are no runs under the new reference. On `409 workspace_in_use`, preserve the directory and [check the previous policy](operations.md#changing-workspace-policies). A rejected registration consumes no key or capacity.
+
 Busy requests fail without cancelling work or scheduling a later release. Only `state: released` confirms handback. Repeating the release is safe even after external removal. The runner does not delete files, native history or past receipts. The preparer decides whether to keep the files and checks for other users before disposal.
 
 ## Reading an outcome

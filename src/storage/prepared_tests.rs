@@ -53,11 +53,9 @@ impl Fixture {
         }
     }
     fn attach(&self, store: &mut SqliteStore, policy: Policy) -> Result<(), StorageError> {
-        store.attach_prepared(
-            policy,
-            Directory::inspect(&self.root).unwrap(),
-            &self.ownership,
-        )
+        let root = Directory::inspect(&self.root).unwrap();
+        store.reopen_root(&policy, &root, &self.ownership)?;
+        store.enroll_prepared(std::iter::once(&(policy, root)), &self.ownership)
     }
     fn open(&self) -> SqliteStore {
         let mut store = SqliteStore::open(&self.db).unwrap();
@@ -178,6 +176,179 @@ fn a_static_daemon_cannot_claim_or_recover_jobs_without_their_root() {
     ));
     let mut store = f.open();
     assert!(store.service_claim(1000).unwrap().is_some());
+}
+
+#[test]
+fn prepared_startup_second_insert_failure_keeps_original_configuration_usable() {
+    for reverse in [false, true] {
+        let f = Fixture::new();
+        let other = f.root.with_file_name("other");
+        fs::create_dir(&other).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut entries: Vec<_> = [("analysis", f.root.clone()), ("other", other.clone())]
+            .into_iter()
+            .map(|(id, root)| WorkspaceEntry {
+                id: id.into(),
+                revision: "v1".into(),
+                access: WorkspaceAccess::Exclusive,
+                location: WorkspaceLocation::Prepared {
+                    root,
+                    owner_id: f.ns.owner_id.clone(),
+                    client_id: f.ns.client_id.clone(),
+                    max_active: 1,
+                    max_history: 4,
+                },
+            })
+            .collect();
+        if reverse {
+            entries.reverse();
+        }
+        let registry = WorkspaceRegistry::prepare(
+            WorkspaceConfig {
+                ownership_directory: f.ownership.path.clone(),
+                entries,
+            },
+            Path::new("."),
+        )
+        .unwrap();
+        let mut store = SqliteStore::open(&f.db).unwrap();
+        store.connection.execute_batch("CREATE TEMP TRIGGER reject_second BEFORE INSERT ON prepared_roots WHEN (SELECT count(*) FROM prepared_roots)=1 BEGIN SELECT RAISE(ABORT,'second acquisition'); END;").unwrap();
+        let err = registry.attach(&mut store).unwrap_err();
+        assert!(format!("{err:?}").contains("second acquisition"), "{err:?}");
+        assert!(store.prepared.is_empty());
+        drop(store);
+        SqliteStore::open_read_only(&f.db, None).unwrap();
+        for root in [&f.root, &other] {
+            assert!(!root.join(".agent-runner-prepared").exists());
+            crate::workspace::prepared::reject_reserved_tree(root).unwrap();
+        }
+        let mut retry = SqliteStore::open(&f.db).unwrap();
+        // A shared lock permits inspection but rejects the second exclusive acquisition.
+        let (policy, dir) = &registry.prepared["other"];
+        let record =
+            Anchor::identity(dir, &f.db, &f.ownership, &policy.id, &policy.namespace).unwrap();
+        let claim = other.join(".agent-runner-claim");
+        fs::write(&claim, &record).unwrap();
+        fs::set_permissions(&claim, fs::Permissions::from_mode(0o600)).unwrap();
+        let reader = fs::File::open(&claim).unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(registry.attach(&mut retry).is_err());
+        assert!(f.root.join(".agent-runner-claim").exists());
+        assert!(!f.root.join(".agent-runner-prepared").exists());
+        assert_eq!(fs::read(&claim).unwrap(), record);
+        SqliteStore::open_read_only(&f.db, None).unwrap();
+        crate::workspace::prepared::reject_reserved_tree(&f.root.join("a")).unwrap();
+        drop(reader);
+        registry.attach(&mut retry).unwrap();
+        assert_eq!(retry.prepared.len(), 2);
+        f.register(&mut retry, "a");
+    }
+}
+
+#[test]
+fn prepared_startup_recovers_committed_claim_only_for_its_original_owner() {
+    let f = Fixture::new();
+    drop(f.open());
+    let owner = f.root.join(".agent-runner-prepared");
+    let claim = f.root.join(".agent-runner-claim");
+    fs::rename(&owner, &claim).unwrap();
+    let record = fs::read(&claim).unwrap();
+    let mut other = SqliteStore::open(f.db.with_extension("other")).unwrap();
+    assert!(f.attach(&mut other, f.policy()).is_err());
+    assert_eq!(fs::read(&claim).unwrap(), record);
+    let mut db = f.open();
+    assert_eq!(fs::read(&owner).unwrap(), record);
+    assert!(!claim.exists());
+    f.register(&mut db, "a");
+    drop(db);
+    fs::rename(&owner, &claim).unwrap();
+    let mut db = SqliteStore::open(&f.db).unwrap();
+    assert!(f.attach(&mut db, f.policy()).is_err());
+    assert!(!owner.exists());
+    assert_eq!(fs::read(&claim).unwrap(), record);
+}
+
+#[test]
+fn prepared_transition_rechecks_a_moved_directory_without_consuming_capacity() {
+    let f = Fixture::new();
+    let old = f.root.with_file_name("old");
+    fs::create_dir(&old).unwrap();
+    let mut db = SqliteStore::open(&f.db).unwrap();
+    let mut input = admission("queued");
+    input.workspace = Some(WorkspacePlan {
+        id: input.workspace_id.clone(),
+        revision: "old".into(),
+        prepared_ref: None,
+        access: WorkspaceAccess::Exclusive,
+        location: Location::Existing {
+            directory: Directory::inspect(&old).unwrap(),
+        },
+    });
+    db.service_admit(&input).unwrap();
+    f.attach(&mut db, f.policy()).unwrap();
+    fs::rename(old, f.root.join("moved")).unwrap();
+    assert!(matches!(
+        db.register_prepared(&f.ns, "analysis", "retry", "moved", None),
+        Err(StorageError::WorkspaceInUse)
+    ));
+    let other = db
+        .register_prepared(&f.ns, "analysis", "retry", "b", None)
+        .unwrap();
+    assert!(
+        db.release_prepared(&f.ns, "analysis", &other.reference, true)
+            .unwrap()
+            .released
+    );
+}
+
+#[test]
+fn prepared_transition_protects_an_already_registered_child_until_settlement() {
+    let f = Fixture::new();
+    let mut db = f.open();
+    let reference = f.register(&mut db, "a");
+    drop(db);
+    // Model an installation that accepted a conflicting registration before the guard.
+    // Use an independent storage admission, never a fabricated prepared_runs link.
+    let mut legacy = SqliteStore::open(&f.db).unwrap();
+    let mut input = admission("old");
+    input.workspace = Some(WorkspacePlan {
+        id: input.workspace_id.clone(),
+        revision: "old".into(),
+        prepared_ref: None,
+        access: WorkspaceAccess::Exclusive,
+        location: Location::Existing {
+            directory: Directory::inspect(&f.root.join("a")).unwrap(),
+        },
+    });
+    let AdmissionOutcome::Accepted(run) = legacy.service_admit(&input).unwrap() else {
+        panic!()
+    };
+    drop(legacy);
+    let mut db = f.open();
+    assert_eq!(
+        db.prepared_status(&f.ns, "analysis", &reference).unwrap().1,
+        ["recovery_required"]
+    );
+    assert!(matches!(
+        db.release_prepared(&f.ns, "analysis", &reference, true),
+        Err(StorageError::WorkspaceInUse)
+    ));
+    assert!(matches!(
+        db.resolve_prepared(&f.ns, "analysis", &reference),
+        Err(StorageError::WorkspaceInUse)
+    ));
+    db.service_stop(
+        &f.ns,
+        &run.run_id,
+        crate::storage::service::StopCause::Cancelled,
+        1001,
+    )
+    .unwrap();
+    assert!(
+        db.release_prepared(&f.ns, "analysis", &reference, true)
+            .unwrap()
+            .released
+    );
 }
 
 #[test]

@@ -26,6 +26,182 @@ fn secret(path: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn check_prepared_startup(failure: &str, nested: bool) {
+    use agent_runner_server::{
+        application::ServiceError, server::ServerError, storage::StorageError,
+    };
+    use std::{net::TcpListener, os::unix::fs::PermissionsExt};
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let config = root.join("config.json");
+    let db = root.join("runs.sqlite");
+    for dir in ["owner", "work", "jobs", "jobs/incident-42"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    secret(&root.join("secret"));
+    for (name, byte) in [("k1", "51"), ("k2", "52")] {
+        secret(&root.join(name));
+        fs::write(root.join(name), byte.repeat(32)).unwrap();
+    }
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut a = settings(port);
+    a["retention"] = json!({"request_digest_key_file":"k1","input_retention_ms":60000});
+    let path = if nested { "jobs/incident-42" } else { "work" };
+    a["workspaces"] = json!({"ownership_directory":"owner","entries":[{"id":"workspace","revision":"v1","access":"exclusive","location":{"kind":"existing","path":path}}]});
+    let mut b = a.clone();
+    b["workspaces"]["entries"] = json!([{"id":"analysis","revision":"v1","access":"exclusive","location":{"kind":"prepared","root":"jobs","owner_id":"owner","client_id":"client","max_active":1,"max_history":4}}]);
+    b["profiles"][0]["workspaces"] = json!(["analysis"]);
+    b["clients"][0]["scopes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("workspace_manage"));
+    b["clients"][0]["managed_workspace_ids"] = json!(["analysis"]);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let post = |endpoint: &str| {
+        client
+            .post(format!("http://127.0.0.1:{port}/v1/{endpoint}"))
+            .bearer_auth(format!("full.{}", "07".repeat(32)))
+    };
+    let request = json!({"profile_id":"profile","workspace_id":"workspace","input":{"request":"check"},"idempotency_key":"original"});
+    let serve = |server: agent_runner_server::server::Server| {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(server.run(stop.clone()));
+        (stop, task)
+    };
+    let count = || {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM prepared_roots", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    write_config(&config, &a);
+    let (stop, task) = serve(
+        PreparedServer::load(&config)
+            .unwrap()
+            .start()
+            .await
+            .unwrap(),
+    );
+    let first = post("runs").json(&request).send().await.unwrap();
+    assert_eq!(first.status(), 202);
+    let receipt: Value = first.json().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rusqlite::Connection::open(&db).unwrap().query_row("SELECT EXISTS(SELECT 1 FROM runs JOIN input_retention USING(owner_id,client_id,run_id) WHERE state='succeeded')",[],|r|r.get::<_,bool>(0)).unwrap() { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert!(doctor(root, &["--storage"]).status.success());
+    assert_eq!(count(), 0);
+    let before = fs::read(&db).unwrap();
+    write_config(&config, &b);
+    match failure {
+        "key" => {
+            let mut bad = b.clone();
+            bad["retention"]["request_digest_key_file"] = json!("k2");
+            write_config(&config, &bad);
+            assert!(!doctor(root, &["--storage"]).status.success());
+            assert_eq!(fs::read(&db).unwrap(), before);
+            assert!(matches!(
+                PreparedServer::load(&config).unwrap().start().await,
+                Err(ServerError::Service(ServiceError::Storage(
+                    StorageError::InvalidState
+                )))
+            ));
+        }
+        "bind" => {
+            let _port = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            assert!(matches!(
+                PreparedServer::load(&config).unwrap().start().await,
+                Err(ServerError::Bind)
+            ));
+        }
+        "maintenance" => {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_agent-runner-server"))
+                .arg("--config")
+                .arg(&config)
+                .args(["quarantine", "list"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        _ => unreachable!(),
+    }
+    write_config(&config, &a);
+    let evidence = [
+        ".agent-runner-claim",
+        ".agent-runner-prepared",
+        ".agent-runner-current",
+        ".agent-runner-next",
+    ]
+    .map(|name| root.join("jobs").join(name).exists());
+    let diagnostic = doctor(root, &["--storage"]);
+    let restored = PreparedServer::load(&config).unwrap().start().await;
+    assert!(
+        restored.is_ok() && diagnostic.status.success(),
+        "{failure}: roots={}, files={evidence:?}, restart={:?}",
+        count(),
+        restored.err()
+    );
+    assert_eq!(count(), 0);
+    assert_eq!(evidence, [false; 4]);
+    let (stop, task) = serve(restored.unwrap());
+    let replay = post("runs").json(&request).send().await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["run_id"],
+        receipt["run_id"]
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    write_config(&config, &b);
+    let (stop, task) = serve(
+        PreparedServer::load(&config)
+            .unwrap()
+            .start()
+            .await
+            .unwrap(),
+    );
+    let registered: Value = post("workspaces").json(&json!({"workspace_id":"analysis","directory":"incident-42","registration_key":"register"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(registered["state"], "ready");
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prepared_startup_rejected_key_preserves_previous_setup() {
+    for nested in [false, true] {
+        check_prepared_startup("key", nested).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prepared_startup_bind_conflict_preserves_previous_setup() {
+    check_prepared_startup("bind", true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prepared_startup_maintenance_does_not_enroll_new_roots() {
+    check_prepared_startup("maintenance", true).await;
+}
+
 #[test]
 fn offline_migration_requires_an_existing_supported_unlocked_database() {
     use rusqlite::Connection;

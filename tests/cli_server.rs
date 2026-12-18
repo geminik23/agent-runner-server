@@ -307,6 +307,15 @@ fn isolated_command(root: &Path) -> Command {
 }
 
 async fn start_fixture(root: &Path, port: u16) -> (ChildGuard, reqwest::Client, String, String) {
+    try_start_fixture(root, port)
+        .await
+        .expect("fixture server exited")
+}
+
+async fn try_start_fixture(
+    root: &Path,
+    port: u16,
+) -> Result<(ChildGuard, reqwest::Client, String, String), std::process::ExitStatus> {
     let child = isolated_command(root)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -329,17 +338,16 @@ async fn start_fixture(root: &Path, port: u16) -> (ChildGuard, reqwest::Client, 
                 .await
                 .is_ok_and(|response| response.status() == 200)
             {
-                break;
+                return Ok((child, client, url, bearer));
             }
             if let Some(status) = child.0.try_wait().unwrap() {
-                panic!("fixture server exited: {status}");
+                return Err(status);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("fixture server readiness");
-    (child, client, url, bearer)
+    .expect("fixture server readiness")
 }
 
 fn prepared_fixture(root: &Path) -> Value {
@@ -401,6 +409,155 @@ async fn prepared_overlap_rejected_before_any_ownership_writes() {
         ] {
             assert!(!root.join(name).exists(), "{kind} wrote {name}");
         }
+    }
+}
+
+#[tokio::test]
+async fn prepared_transition_requires_legacy_settlement() {
+    use std::fs;
+    for managed in [false, true] {
+        let (temp, _cleanup, port, _) = isolated_fixture();
+        let root = temp.path();
+        let config = root.join("config.json");
+        let mut a: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let mut b = prepared_fixture(root);
+        b["workspaces"]["entries"].as_array_mut().unwrap().pop();
+        b["profiles"][0]["workspaces"] = json!(["a"]);
+        b["workspaces"]["entries"][2]["id"] = json!("analysis");
+        b["clients"][1]["managed_workspace_ids"] = json!(["analysis"]);
+        b["profiles"][1]["workspaces"] = json!(["analysis"]);
+        let jobs = root.join("jobs");
+        fs::set_permissions(&jobs, fs::Permissions::from_mode(0o700)).unwrap();
+        a["workspaces"]["entries"][1]["id"] = json!("legacy");
+        a["profiles"][1]["workspaces"] = json!(["legacy"]);
+        a["profiles"][2]["workspaces"] = json!(["legacy"]);
+        a["workspaces"]["entries"][1]["location"] = if managed {
+            json!({"kind":"managed","root":"jobs","max_sessions":4})
+        } else {
+            fs::create_dir(jobs.join("incident-42")).unwrap();
+            json!({"kind":"existing","path":"jobs/incident-42"})
+        };
+        let save = |cfg: &Value| fs::write(&config, serde_json::to_vec(cfg).unwrap()).unwrap();
+        save(&a);
+        let exe = root.join("fake-claude");
+        let script = fs::read_to_string(&exe).unwrap().replace(
+            "printf x >>",
+            "echo $$ > starting.pid\nmv starting.pid running.pid\nexec sleep 30\nprintf x >>",
+        );
+        fs::write(exe, script).unwrap();
+        let (mut child, client, url, bearer) = start_fixture(root, port).await;
+        let body = json!({"profile_id":"claude","workspace_id":"legacy","idempotency_key":"before","input":{"request":"inspect"}});
+        let run = rest_start(&client, &url, &bearer, &body, 202).await;
+        let id = run["run_id"].as_str().unwrap();
+        let name = if managed {
+            run["session_id"].as_str().unwrap()
+        } else {
+            "incident-42"
+        };
+        let marker = jobs.join(name).join("running.pid");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let pid = fs::read_to_string(&marker).unwrap();
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+            while Path::new("/proc").join(pid.trim()).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let list = isolated_command(root)
+            .args(["quarantine", "list"])
+            .output()
+            .unwrap();
+        assert!(
+            list.status.success() && String::from_utf8_lossy(&list.stdout).contains(id),
+            "{list:?}"
+        );
+        let handback = |client: reqwest::Client, url: String| async move {
+            let manager = format!("manager.{}", "08".repeat(32));
+            let base = format!("{url}/v1/workspaces");
+            let registered: Value = client
+                .post(&base)
+                .bearer_auth(&manager)
+                .json(&json!({"workspace_id":"analysis","directory":name,"registration_key":"new"}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let reference = registered["workspace_ref"].as_str().expect("registration");
+            let view: Value = client
+                .get(format!("{base}/{reference}"))
+                .bearer_auth(&manager)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let result: Value = client
+                .post(format!("{base}/{reference}/release"))
+                .bearer_auth(&manager)
+                .json(&json!({"confirm_end_sessions":true}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (view, result)
+        };
+        save(&b);
+        if let Ok((child, client, url, _)) = try_start_fixture(root, port).await {
+            let observed = handback(client, url).await;
+            stop_live_daemon(child).await;
+            panic!("legacy reservation was ignored: {observed:?}");
+        }
+        let before = fs::read(root.join("runs.sqlite")).unwrap();
+        let diagnostic = isolated_command(root)
+            .args(["doctor", "--storage", "--json"])
+            .output()
+            .unwrap();
+        assert!(!diagnostic.status.success());
+        assert!(
+            String::from_utf8_lossy(&diagnostic.stdout).contains("workspace_in_use"),
+            "{diagnostic:?}"
+        );
+        assert_eq!(before, fs::read(root.join("runs.sqlite")).unwrap());
+        for name in [
+            ".agent-runner-prepared",
+            ".agent-runner-claim",
+            ".agent-runner-current",
+        ] {
+            assert!(!jobs.join(name).exists());
+        }
+        save(&a);
+        let release = isolated_command(root)
+            .args(["quarantine", "release", id, "--confirm-no-cli-process"])
+            .output()
+            .unwrap();
+        assert!(release.status.success(), "{release:?}");
+        save(&b);
+        let (child, client, url, bearer) = start_fixture(root, port).await;
+        let history: Value = client
+            .get(format!("{url}/v1/runs/{id}"))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(history["state"], "interrupted");
+        let (view, result) = handback(client, url).await;
+        assert_eq!(view["blockers"], json!([]));
+        assert_eq!(result["state"], "released");
+        assert!(marker.exists());
+        stop_live_daemon(child).await;
     }
 }
 

@@ -179,7 +179,10 @@ impl SqliteStore {
             }
             _ => "database_unverified",
         })?;
-        Self::check_roots(&connection, registry, true).map_err(|_| "owner_unverified")?;
+        Self::check_roots(&connection, registry, true).map_err(|error| match error {
+            StorageError::WorkspaceInUse => "workspace_in_use",
+            _ => "owner_unverified",
+        })?;
         Ok(Self::from_connection(connection))
     }
 
@@ -198,16 +201,17 @@ impl SqliteStore {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
-        if diagnostic && let Some(registry) = registry {
+        if let Some(registry) = registry {
             for (id, (_, root)) in &registry.prepared {
-                if crate::workspace::prepared::Anchor::has_evidence(root)
-                    && !db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM prepared_roots WHERE workspace_id=?1)",
-                        [id],
-                        |r| r.get::<_, bool>(0),
-                    )?
-                {
-                    return Err(StorageError::InvalidState);
+                if !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM prepared_roots WHERE workspace_id=?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    super::prepared::check_transition(db, root)?;
+                    if diagnostic && crate::workspace::prepared::Anchor::has_evidence(root) {
+                        return Err(StorageError::InvalidState);
+                    }
                 }
             }
         }

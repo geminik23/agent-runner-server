@@ -553,9 +553,20 @@ impl RunService {
         let path = path.as_ref().to_path_buf();
         let registry = workspaces.clone();
         let mut owned = tokio::task::spawn_blocking(move || {
-            let mut owned = open_owned_store(&path, registry.as_deref(), &states, Some(&capacity))?;
+            let mut owned = open_owned_store(
+                &path,
+                registry.as_deref(),
+                &states,
+                Some((&capacity, inputs.as_ref())),
+            )?;
             owned.store.configure_inputs(inputs)?;
             owned.store.configure_capacity(capacity)?;
+            owned.store.service_recover(ServiceClock::Wall)?;
+            #[cfg(target_os = "linux")]
+            if let Some(registry) = registry.as_deref() {
+                owned.store.reconcile_prepared_uses()?;
+                registry.attach(&mut owned.store)?;
+            }
             Ok::<_, ServiceError>(owned)
         })
         .await
@@ -632,19 +643,7 @@ impl RunService {
             }
             owned.close()
         });
-        if let Err(error) = database
-            .call(move |store| {
-                store.service_recover(ServiceClock::Wall)?;
-                #[cfg(target_os = "linux")]
-                store.reconcile_prepared_uses()?;
-                Ok(())
-            })
-            .await
-        {
-            let _ = database.stop().await;
-            let _ = tokio::task::spawn_blocking(move || database_thread.join()).await;
-            return Err(error);
-        }
+
         let (changes, _) = watch::channel(0_u64);
         let intake = Arc::new(Semaphore::new(limits.database_queue));
         let shared = Arc::new(Shared {
@@ -1792,7 +1791,10 @@ pub(crate) fn open_owned_store(
     path: &Path,
     registry: Option<&WorkspaceRegistry>,
     states: &[(String, PathBuf, PathBuf)],
-    capacity: Option<&crate::storage::capacity::CapacityPolicy>,
+    policies: Option<(
+        &crate::storage::capacity::CapacityPolicy,
+        Option<&crate::storage::inputs::InputPolicy>,
+    )>,
 ) -> Result<OwnedStore, ServiceError> {
     #[cfg(target_os = "linux")]
     if let Some(registry) = registry {
@@ -1805,8 +1807,9 @@ pub(crate) fn open_owned_store(
     }
     let (guard, canonical) = lock_database(path)?;
     let readonly = SqliteStore::open_read_only(&canonical, registry)?;
-    if let Some(policy) = capacity {
-        readonly.verify_capacity(policy)?;
+    if let Some((capacity, inputs)) = policies {
+        readonly.verify_capacity(capacity)?;
+        readonly.verify_inputs(inputs)?;
     }
     let mut owner = if let Some(registry) = registry {
         let owner = registry.acquire_owner(&canonical, states, &readonly)?;
@@ -1822,7 +1825,8 @@ pub(crate) fn open_owned_store(
     let mut store = open_locked_store(&canonical, guard.file())?;
     #[cfg(target_os = "linux")]
     if let Some(registry) = registry {
-        registry.attach(&mut store)?;
+        // Maintenance and recovery may reopen enrolled roots, but cannot claim new ones.
+        store.reopen_prepared(registry)?;
     }
     if let Some(owner) = &mut owner {
         owner.reconcile(&mut store)?;

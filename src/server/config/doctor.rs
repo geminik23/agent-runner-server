@@ -328,6 +328,7 @@ pub async fn inspect_with_storage(
                     "database_incompatible"
                     | "owner_mismatch"
                     | "journal_mismatch"
+                    | "workspace_in_use"
                     | "capacity_binding_mismatch" => "failed",
                     _ => "unknown",
                 };

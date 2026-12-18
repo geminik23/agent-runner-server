@@ -780,9 +780,7 @@ impl WorkspaceRegistry {
         &self,
         store: &mut crate::storage::SqliteStore,
     ) -> Result<(), ServiceError> {
-        for (policy, root) in self.prepared.values() {
-            store.attach_prepared(policy.clone(), root.clone(), &self.ownership_directory)?;
-        }
+        store.enroll_prepared(self.prepared.values(), &self.ownership_directory)?;
         Ok(())
     }
 

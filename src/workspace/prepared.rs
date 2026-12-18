@@ -12,9 +12,11 @@ use std::{
 };
 
 const OWNER: &str = ".agent-runner-prepared";
+// A claim reserves this root for a retry without excluding the old static configuration.
+const CLAIM: &str = ".agent-runner-claim";
 const CURRENT: &str = ".agent-runner-current";
 const NEXT: &str = ".agent-runner-next";
-const INITIAL: &str = "00000000000000000000000000000000";
+pub(crate) const INITIAL: &str = "00000000000000000000000000000000";
 
 pub(crate) fn check_root(root: &Directory) -> Result<(), ServiceError> {
     use std::os::unix::fs::PermissionsExt;
@@ -51,6 +53,7 @@ pub(crate) struct Anchor {
     record: serde_json::Value,
     directory: File,
     lock: FileLock,
+    pending: bool,
     #[cfg(test)]
     pub interrupt: u8,
 }
@@ -91,7 +94,9 @@ impl Anchor {
     }
 
     pub fn has_evidence(root: &Directory) -> bool {
-        [OWNER,CURRENT,NEXT].iter().any(|name| !matches!(fs::symlink_metadata(root.path.join(name)), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+        [OWNER, CLAIM, CURRENT, NEXT].iter().any(|name| {
+            !matches!(fs::symlink_metadata(root.path.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
     }
 
     // The diagnostic path must not create locks, advance a witness, or remove staging files.
@@ -105,7 +110,9 @@ impl Anchor {
         witness: &str,
     ) -> Result<(), ServiceError> {
         let record = Self::record(root, database, ownership, id, ns)?;
-        if serde_json::to_vec(&record).map_err(invalid)? != identity {
+        if open_owner(&root.path.join(CLAIM))?.is_some()
+            || serde_json::to_vec(&record).map_err(invalid)? != identity
+        {
             return Err(ServiceError::InvalidConfiguration);
         }
         let owner =
@@ -123,19 +130,47 @@ impl Anchor {
         Ok(())
     }
 
-    pub fn acquire(
-        root: Directory,
+    pub fn identity(
+        root: &Directory,
         database: &Path,
         ownership: &Directory,
         id: &str,
         ns: &Namespace,
-        fresh: bool,
-    ) -> Result<Self, ServiceError> {
-        let record = Self::record(&root, database, ownership, id, ns)?;
+    ) -> Result<Vec<u8>, ServiceError> {
+        let record = Self::record(root, database, ownership, id, ns)?;
         let identity = serde_json::to_vec(&record).map_err(invalid)?;
         if identity.len() > 16_384 {
             return Err(ServiceError::InvalidConfiguration);
         }
+        Ok(identity)
+    }
+
+    pub fn preflight_claim(root: &Directory, identity: &[u8]) -> Result<(), ServiceError> {
+        if open_owner(&root.path.join(OWNER))?.is_some()
+            || open_owner(&root.path.join(NEXT))?.is_some()
+        {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+        let staged = open_owner(&root.path.join(CLAIM))?;
+        if let Some(file) = &staged {
+            verify_owner(file, &serde_json::from_slice(identity).map_err(invalid)?)?;
+        }
+        if let Some(file) = open_owner(&root.path.join(CURRENT))? {
+            let mut token = String::new();
+            file.take(33).read_to_string(&mut token).map_err(invalid)?;
+            if staged.is_none() || token != INITIAL {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn acquire(
+        root: Directory,
+        identity: Vec<u8>,
+        witness: Option<&str>,
+    ) -> Result<Self, ServiceError> {
+        let record = serde_json::from_slice(&identity).map_err(invalid)?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -146,30 +181,74 @@ impl Anchor {
             return Err(ServiceError::InvalidConfiguration);
         }
         let owner = anchored(&directory, OWNER);
-        if open_owner(&owner)?.is_none()
-            && (!fresh
-                || open_owner(&anchored(&directory, CURRENT))?.is_some()
-                || open_owner(&anchored(&directory, NEXT))?.is_some())
-        {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-        let (lock, created) = lock_owner_file(&owner, &record)?;
+        let claim = anchored(&directory, CLAIM);
+        // Never recreate a missing committed record. A staged claim is resumable only
+        // for the original installation and the initial, never-used witness.
+        let staged = open_owner(&claim)?;
+        let existing = open_owner(&owner)?;
+        let pending = existing.is_none();
+        let lock = match (existing, staged, witness) {
+            (Some(file), None, Some(_)) => FileLock::exclusive(file)?,
+            (None, Some(file), None | Some(INITIAL)) => FileLock::exclusive(file)?,
+            (None, None, None) => {
+                // Serialize creation across databases, including a concurrent claim rename.
+                let _guard = FileLock::exclusive(directory.try_clone().map_err(unavailable)?)?;
+                if [OWNER, CLAIM, CURRENT, NEXT]
+                    .iter()
+                    .any(|name| !matches!(open_owner(&anchored(&directory, name)), Ok(None)))
+                {
+                    return Err(ServiceError::InvalidConfiguration);
+                }
+                lock_owner_file(&claim, &record)?.0
+            }
+            _ => return Err(ServiceError::InvalidConfiguration),
+        };
         let anchor = Self {
             root,
             identity,
             record,
             directory,
             lock,
+            pending,
             #[cfg(test)]
             interrupt: 0,
         };
-        if created {
-            if !fresh || anchor.read(NEXT)?.is_some() {
+        let file = open_owner(if pending { &claim } else { &owner })?
+            .ok_or(ServiceError::InvalidConfiguration)?;
+        anchor.verify_locked(&file)?;
+        if pending {
+            if open_owner(&owner)?.is_some()
+                || open_owner(&anchored(&anchor.directory, NEXT))?.is_some()
+            {
                 return Err(ServiceError::InvalidConfiguration);
             }
-            anchor.write_new(CURRENT, INITIAL)?;
+            if anchor.read(CURRENT)?.is_none() && witness.is_none() {
+                anchor.write_new(CURRENT, INITIAL)?;
+            }
+            if anchor.read(CURRENT)?.as_deref() != Some(INITIAL) {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+            anchor.directory.sync_all().map_err(unavailable)?;
         }
         Ok(anchor)
+    }
+
+    pub fn finish_claim(&mut self) -> Result<(), ServiceError> {
+        if self.pending {
+            let claim = anchored(&self.directory, CLAIM);
+            let owner = anchored(&self.directory, OWNER);
+            let file = open_owner(&claim)?.ok_or(ServiceError::InvalidConfiguration)?;
+            self.verify_locked(&file)?;
+            if open_owner(&owner)?.is_some() {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+            fs::rename(claim, owner)
+                .and_then(|_| self.directory.sync_all())
+                .map_err(unavailable)?;
+            self.pending = false;
+            self.check(INITIAL)?;
+        }
+        Ok(())
     }
 
     pub fn child(&self, name: &str) -> Result<Directory, ServiceError> {
@@ -221,11 +300,10 @@ impl Anchor {
             .map_err(unavailable)
     }
 
-    pub fn recover(&self, expected: Option<&str>) -> Result<(), ServiceError> {
+    pub fn recover(&self, expected: &str) -> Result<(), ServiceError> {
         let current = self
             .read(CURRENT)?
             .ok_or(ServiceError::InvalidConfiguration)?;
-        let expected = expected.unwrap_or(INITIAL);
         if current == expected {
             // An interrupted write before commit may have left a short private staging file.
             let next = anchored(&self.directory, NEXT);
@@ -244,16 +322,23 @@ impl Anchor {
     pub fn check(&self, expected: &str) -> Result<(), ServiceError> {
         let file = open_owner(&anchored(&self.directory, OWNER))?
             .ok_or(ServiceError::InvalidConfiguration)?;
-        let meta = file.metadata().map_err(unavailable)?;
-        let locked = self.lock.file().metadata().map_err(unavailable)?;
-        if (meta.dev(), meta.ino()) != (locked.dev(), locked.ino())
-            || self.read(CURRENT)?.as_deref() != Some(expected)
+        if self.read(CURRENT)?.as_deref() != Some(expected)
             || self.read(NEXT)?.is_some()
+            || open_owner(&anchored(&self.directory, CLAIM))?.is_some()
         {
             return Err(ServiceError::InvalidConfiguration);
         }
+        self.verify_locked(&file)
+    }
+
+    fn verify_locked(&self, file: &File) -> Result<(), ServiceError> {
+        let meta = file.metadata().map_err(unavailable)?;
+        let locked = self.lock.file().metadata().map_err(unavailable)?;
+        if (meta.dev(), meta.ino()) != (locked.dev(), locked.ino()) {
+            return Err(ServiceError::InvalidConfiguration);
+        }
         check_root(&self.root)?;
-        verify_owner(&file, &self.record)
+        verify_owner(file, &self.record)
     }
 
     pub fn stage(&self, token: &str) -> Result<(), ServiceError> {

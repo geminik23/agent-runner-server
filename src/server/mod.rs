@@ -178,6 +178,14 @@ impl Server {
                 return Err(ServerError::Bind);
             }
         };
+        Self::from_listener(listener, service, limits)
+    }
+
+    fn from_listener(
+        listener: TcpListener,
+        service: RunService,
+        limits: ServerLimits,
+    ) -> Result<Self, ServerError> {
         let address = listener.local_addr().map_err(|_| ServerError::Bind)?;
         let transport_stop = CancellationToken::new();
         let shared = Arc::new(Shared {

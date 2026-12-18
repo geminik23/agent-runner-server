@@ -4,7 +4,10 @@ use crate::workspace::{
     Directory, Location, WorkspaceAccess, WorkspacePlan, prepared::Anchor, valid_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone)]
 pub(crate) struct Policy {
@@ -91,6 +94,9 @@ impl Root {
         if self.anchor.child(&name).map_err(unavailable)? != directory {
             return Err(StorageError::WorkspaceUnverified);
         }
+        if legacy_child_busy(db, &directory)? {
+            return Err(StorageError::WorkspaceInUse);
+        }
         Ok(WorkspacePlan {
             prepared_ref: Some(reference.into()),
             id: self.policy.id.clone(),
@@ -101,74 +107,198 @@ impl Root {
     }
 }
 
-impl SqliteStore {
-    pub(crate) fn attach_prepared(
-        &mut self,
-        policy: Policy,
-        root: Directory,
-        ownership: &Directory,
-    ) -> Result<(), StorageError> {
-        let ns = &policy.namespace;
-        super::sqlite::validate_namespace(ns)?;
-        if !valid_id(&policy.id)
-            || !valid_id(&policy.revision)
-            || !(1..=1_000_000).contains(&policy.max_history)
-            || !(1..=policy.max_history).contains(&policy.max_active)
-            || self.prepared.contains_key(&policy.id)
+// Session-only quarantine is not a physical hold. It still needs the old configuration
+// for offline maintenance, so it prevents taking over that tree, not ordinary execution.
+const LEGACY_USE: &str = "FROM run_workspaces w
+    JOIN runs r USING(owner_id,client_id,run_id)
+    LEFT JOIN sessions s ON s.owner_id=r.owner_id AND s.client_id=r.client_id AND s.session_id=r.session_id
+    LEFT JOIN workspace_settlements z ON z.owner_id=w.owner_id AND z.client_id=w.client_id AND z.run_id=w.run_id
+    WHERE (w.held OR w.uncertain OR z.run_id IS NULL OR s.reserved_run_id=w.run_id
+           OR r.state IN ('queued','preparing','running','validating'))
+    AND NOT EXISTS (SELECT 1 FROM prepared_runs p WHERE p.owner_id=w.owner_id AND p.client_id=w.client_id AND p.run_id=w.run_id)";
+
+pub(super) fn check_transition(db: &Connection, root: &Directory) -> Result<(), StorageError> {
+    let mut uses = db.prepare(&format!(
+        "SELECT w.owner_id,w.client_id,w.run_id,w.resource_path {LEGACY_USE}"
+    ))?;
+    let mut ancestors = db.prepare("SELECT device,inode,is_target FROM workspace_ancestors WHERE owner_id=?1 AND client_id=?2 AND run_id=?3")?;
+    let mut rows = uses.query([])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(3)?;
+        let (device, path) = key
+            .split_once(':')
+            .ok_or(StorageError::WorkspaceUnverified)?;
+        let path = Path::new(if path.is_empty() { "/" } else { path });
+        if u64::from_str_radix(device, 16).map_err(unavailable)? == root.device
+            && (path.starts_with(&root.resource_path) || root.resource_path.starts_with(path))
         {
-            return Err(StorageError::InvalidInput("prepared policy"));
+            return Err(StorageError::WorkspaceInUse);
         }
-        let database = self
-            .connection
+        let mut ids = ancestors.query(params![
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?
+        ])?;
+        while let Some(id) = ids.next()? {
+            let dir = (
+                id.get::<_, String>(0)?
+                    .parse::<u64>()
+                    .map_err(unavailable)?,
+                id.get::<_, String>(1)?
+                    .parse::<u64>()
+                    .map_err(unavailable)?,
+            );
+            if dir == (root.device, root.inode)
+                || (id.get::<_, bool>(2)? && root.ancestors.contains(&dir))
+            {
+                return Err(StorageError::WorkspaceInUse);
+            }
+        }
+    }
+    Ok(())
+}
+
+// A formerly disjoint directory can be renamed under an enrolled root. Its pinned
+// identity survives that move. Check just this child via workspace_identity_lookup.
+fn legacy_child_busy(db: &Connection, child: &Directory) -> Result<bool, StorageError> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 {LEGACY_USE} AND (w.owner_id,w.client_id,w.run_id) IN
+        (SELECT owner_id,client_id,run_id FROM workspace_ancestors WHERE device=?1 AND inode=?2))"
+    );
+    Ok(db.query_row(
+        &sql,
+        params![child.device.to_string(), child.inode.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+impl SqliteStore {
+    fn prepared_database(&self) -> Result<PathBuf, StorageError> {
+        self.connection
             .path()
             .filter(|p| !p.is_empty())
-            .ok_or(StorageError::InvalidDatabase)?
-            .to_owned();
-        let tx = self
+            .map(PathBuf::from)
+            .ok_or(StorageError::InvalidDatabase)
+    }
+
+    pub(crate) fn reopen_prepared(
+        &mut self,
+        registry: &crate::workspace::WorkspaceRegistry,
+    ) -> Result<(), StorageError> {
+        for (policy, root) in registry.prepared.values() {
+            self.reopen_root(policy, root, &registry.ownership_directory)?;
+        }
+        Ok(())
+    }
+
+    fn reopen_root(
+        &mut self,
+        policy: &Policy,
+        root: &Directory,
+        ownership: &Directory,
+    ) -> Result<(), StorageError> {
+        let stored: Option<(Vec<u8>, String)> = self
             .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let stored: Option<(Vec<u8>, String)> = tx
             .query_row(
                 "SELECT identity,witness FROM prepared_roots WHERE workspace_id=?1",
                 [&policy.id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let anchor = Anchor::acquire(
-            root,
-            Path::new(&database),
-            ownership,
-            &policy.id,
-            ns,
-            stored.is_none(),
-        )
-        .map_err(unavailable)?;
-        if let Some((identity, witness)) = stored {
-            if identity != anchor.identity {
-                return Err(StorageError::InvalidState);
+        let Some((identity, witness)) = stored else {
+            return Ok(());
+        };
+        if identity
+            != Anchor::identity(
+                root,
+                &self.prepared_database()?,
+                ownership,
+                &policy.id,
+                &policy.namespace,
+            )
+            .map_err(unavailable)?
+        {
+            return Err(StorageError::InvalidState);
+        }
+        let mut anchor =
+            Anchor::acquire(root.clone(), identity, Some(&witness)).map_err(unavailable)?;
+        anchor.finish_claim().map_err(unavailable)?;
+        anchor.recover(&witness).map_err(unavailable)?;
+        self.prepared.insert(
+            policy.id.clone(),
+            Root {
+                policy: policy.clone(),
+                anchor,
+                healthy: true,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn enroll_prepared<'a>(
+        &mut self,
+        entries: impl Iterator<Item = &'a (Policy, Directory)>,
+        ownership: &Directory,
+    ) -> Result<(), StorageError> {
+        let mut new: Vec<_> = entries
+            .filter(|(policy, _)| !self.prepared.contains_key(&policy.id))
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        new.sort_unstable_by_key(|(policy, _)| &policy.id);
+        let database = self.prepared_database()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut pending = Vec::new();
+        for (policy, root) in new {
+            let ns = &policy.namespace;
+            super::sqlite::validate_namespace(ns)?;
+            if !valid_id(&policy.id)
+                || !valid_id(&policy.revision)
+                || !(1..=1_000_000).contains(&policy.max_history)
+                || !(1..=policy.max_history).contains(&policy.max_active)
+            {
+                return Err(StorageError::InvalidInput("prepared policy"));
             }
-            anchor.recover(Some(&witness)).map_err(unavailable)?;
-        } else {
-            anchor.recover(None).map_err(unavailable)?;
+            check_transition(&tx, root)?;
+            let identity = Anchor::identity(root, &database, ownership, &policy.id, ns)
+                .map_err(unavailable)?;
+            Anchor::preflight_claim(root, &identity).map_err(unavailable)?;
             tx.execute(
                 "INSERT OR IGNORE INTO namespaces(owner_id,client_id) VALUES (?1,?2)",
                 params![ns.owner_id, ns.client_id],
             )?;
             tx.execute(
                 "INSERT INTO prepared_roots(workspace_id,owner_id,client_id,identity,witness)
-                 VALUES (?1,?2,?3,?4,lower(hex(zeroblob(16))))",
-                params![policy.id, ns.owner_id, ns.client_id, anchor.identity],
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    policy.id,
+                    ns.owner_id,
+                    ns.client_id,
+                    identity,
+                    crate::workspace::prepared::INITIAL
+                ],
             )?;
+            pending.push((policy, root, identity));
         }
-        tx.commit()?;
-        self.prepared.insert(
-            policy.id.clone(),
-            Root {
-                policy,
+        // Never publish a static exclusion marker or an in-memory root for a partial batch.
+        let mut acquired = Vec::new();
+        for (policy, root, identity) in pending {
+            let anchor = Anchor::acquire(root.clone(), identity, None).map_err(unavailable)?;
+            acquired.push(Root {
+                policy: policy.clone(),
                 anchor,
                 healthy: true,
-            },
-        );
+            });
+        }
+        tx.commit()?;
+        for entry in &mut acquired {
+            entry.anchor.finish_claim().map_err(unavailable)?;
+        }
+        self.prepared
+            .extend(acquired.into_iter().map(|r| (r.policy.id.clone(), r)));
         Ok(())
     }
 
@@ -220,6 +350,9 @@ impl SqliteStore {
             return Err(StorageError::WorkspaceCapacity);
         }
         let child = root.anchor.child(name).map_err(unavailable)?;
+        if legacy_child_busy(&tx, &child)? {
+            return Err(StorageError::WorkspaceInUse);
+        }
         let identity = format!("{:x}:{:x}", child.device, child.inode);
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM prepared_workspaces WHERE physical_id=?1)",
@@ -295,8 +428,19 @@ impl SqliteStore {
         let tx = self.connection.unchecked_transaction()?;
         root.verify(&tx, ns)?;
         let (entry, mut reasons) = status(&tx, id, reference)?;
-        if !entry.released && root.plan(&tx, reference, false).is_err() {
-            reasons.push("identity_unverified".into());
+        if !entry.released {
+            match root.plan(&tx, reference, false) {
+                Ok(_) => {}
+                Err(StorageError::WorkspaceInUse) => {
+                    if !reasons.iter().any(|r| r == "recovery_required") {
+                        reasons.push("recovery_required".into());
+                    }
+                }
+                Err(StorageError::WorkspaceUnverified) => {
+                    reasons.push("identity_unverified".into())
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok((entry, reasons))
     }
@@ -437,12 +581,25 @@ pub(super) fn pin(
         .ok_or(StorageError::NotFound)?;
     let ns = &admission.namespace;
     root.verify(tx, ns)?;
+    // workspaces::pin has already inserted this reservation. Link it before the legacy
+    // check so it cannot conflict with itself. A failed check rolls back both pins.
+    if tx.execute(
+        "INSERT INTO prepared_runs(owner_id,client_id,run_id,workspace_ref)
+         SELECT owner_id,client_id,?3,workspace_ref FROM prepared_workspaces
+         WHERE owner_id=?1 AND client_id=?2 AND workspace_ref=?4 AND workspace_id=?5",
+        params![
+            ns.owner_id,
+            ns.client_id,
+            run_id,
+            reference,
+            admission.workspace_id
+        ],
+    )? != 1
+    {
+        return Err(StorageError::NotFound);
+    }
     if plan != Some(&root.plan(tx, reference, true)?) {
         return Err(StorageError::SessionIncompatible);
     }
-    tx.execute(
-        "INSERT INTO prepared_runs(owner_id,client_id,run_id,workspace_ref) VALUES (?1,?2,?3,?4)",
-        params![ns.owner_id, ns.client_id, run_id, reference],
-    )?;
     Ok(())
 }

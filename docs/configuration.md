@@ -64,6 +64,8 @@ Add this entry to `workspaces.entries`:
 
 Grant `analysis` in the execution profile's `workspaces`. Give the preparer `workspace_manage` and `"managed_workspace_ids": ["analysis"]`. Both roles may use the same credential or separate credentials in the configured namespace. A management-only client can use `"profiles": []`. Management alone grants no run permission. A reference is not a credential.
 
+The daemon enrolls new roots together during startup, before the first registration. A root stays bound to its installation even with no active children. For routine jobs, keep the policy and register a new child name. Before switching an existing tree to `prepared`, follow [the transition checks](operations.md#changing-workspace-policies).
+
 Choose `1 <= max_active <= max_history <= 1000000`. A release frees an active slot but retains the key, name and reference for safe retries. Never reuse a directory name under the same policy. Size the history limit for the lifetime of the policy; raise it before it fills. There is no automatic eviction. A policy revision change prevents new execution of previous registrations but still allows authorized inspection and release. Do not reassign the root or namespace to a different installation.
 
 See the [register, run and release example](api.md#prepared-workspaces). For Rust callers, account for the new `WorkspaceLocation::Prepared` (Linux), `Scope::WorkspaceManage` and workspace storage errors in exhaustive matches. Use `ClientRegistration::with_managed_workspace_ids` for management grants and `RunHandle::start` for resolution; `authorize_start` alone cannot validate a dynamic reference.

@@ -1860,6 +1860,59 @@ fn restarted_uncertain_workspace_blocks_a_different_alias() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn prepared_transition_checks_physical_reservations_across_namespaces() {
+    use crate::workspace::Directory;
+    for queued in [true, false] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let registry = workspace_registry(root);
+        use std::os::unix::fs::PermissionsExt;
+        let mut store = SqliteStore::open(root.join("db")).unwrap();
+        let first = workspace_admission("legacy", "read_a", &registry);
+        store.service_admit(&first).unwrap();
+        if !queued {
+            let job = store.service_claim(1000).unwrap().unwrap();
+            store.service_launch(&job, 1001).unwrap();
+            store.service_recover(1002).unwrap();
+        }
+        let mut attach = |name: &str| {
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            store.enroll_prepared(
+                std::iter::once(&(
+                    super::prepared::Policy {
+                        id: "new".into(),
+                        revision: "v1".into(),
+                        namespace: Namespace {
+                            owner_id: "different".into(),
+                            client_id: "other".into(),
+                        },
+                        max_active: 1,
+                        max_history: 3,
+                    },
+                    Directory::inspect(&root.join(name)).unwrap(),
+                )),
+                &registry.ownership_directory,
+            )
+        };
+        for path in ["a", "a/sub"] {
+            assert!(
+                matches!(attach(path), Err(StorageError::WorkspaceInUse)),
+                "{path}"
+            );
+        }
+        std::fs::rename(root.join("a"), root.join("renamed")).unwrap();
+        assert!(matches!(
+            attach("renamed/sub"),
+            Err(StorageError::WorkspaceInUse)
+        ));
+        std::fs::create_dir(root.join("a0")).unwrap();
+        attach("a0").unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn renamed_workspace_parent_still_conflicts_with_its_registered_child() {
     use crate::workspace::{
         WorkspaceAccess, WorkspaceConfig, WorkspaceEntry, WorkspaceLocation, WorkspaceRegistry,
@@ -2384,6 +2437,66 @@ fn finish_bound_with(
     };
     store.service_finish(&job, &candidate, 1_002, 1024).unwrap();
     job.session_id
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepared_transition_keeps_session_only_maintenance_possible() {
+    use crate::workspace::Directory;
+    let dir = tempdir().unwrap();
+    let registry = workspace_registry(dir.path());
+    let mut store = SqliteStore::open(dir.path().join("db")).unwrap();
+    let input = workspace_admission("failed", "sub_a", &registry);
+    let AdmissionOutcome::Accepted(run) = store.service_admit(&input).unwrap() else {
+        panic!()
+    };
+    let job = store.service_claim(1000).unwrap().unwrap();
+    store.service_launch(&job, 1001).unwrap();
+    let native = SessionRef {
+        runtime: "dummy".into(),
+        state_realm: "dummy".into(),
+        native_id: "failed".into(),
+    };
+    store
+        .service_event(&job, "run.session", b"{}", Some(&native), 8)
+        .unwrap();
+    store
+        .service_finish(
+            &job,
+            &Candidate {
+                state: TerminalState::Failed,
+                disposition: SessionDisposition::Uncertain,
+                ..success()
+            },
+            1002,
+            1024,
+        )
+        .unwrap();
+    assert_eq!(
+        store.quarantine_summary().unwrap().counts["session_only"],
+        1
+    );
+    let parent = Directory::inspect(&dir.path().join("a")).unwrap();
+    assert!(matches!(
+        super::prepared::check_transition(&store.connection, &parent),
+        Err(StorageError::WorkspaceInUse)
+    ));
+    super::prepared::check_transition(
+        &store.connection,
+        &Directory::inspect(&dir.path().join("b")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        store
+            .settle_session(
+                &input.namespace,
+                &run.run_id,
+                CleanupState::Settled,
+                SessionDisposition::Reusable
+            )
+            .unwrap()
+    );
+    super::prepared::check_transition(&store.connection, &parent).unwrap();
 }
 
 #[test]

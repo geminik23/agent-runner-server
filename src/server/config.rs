@@ -571,6 +571,14 @@ impl PreparedServer {
         .map_err(ServerError::Service)
     }
     pub async fn start(self) -> Result<Server, ServerError> {
+        // load_common already validated the address, transport limits and response budget.
+        // Keep the actual socket, not a racy availability probe, before enrolling any roots.
+        if super::unsafe_sdk_logging_enabled() {
+            return Err(ServerError::InvalidConfiguration);
+        }
+        let listener = tokio::net::TcpListener::bind(self.common.listen)
+            .await
+            .map_err(|_| ServerError::Bind)?;
         let service = RunService::open_with_policies(
             self.common.database,
             self.common.access,
@@ -586,7 +594,7 @@ impl PreparedServer {
         )
         .await
         .map_err(ServerError::Service)?;
-        Server::bind(self.common.listen, service, self.common.transport).await
+        Server::from_listener(listener, service, self.common.transport)
     }
 }
 fn read_secret(path: &Path) -> Result<Zeroizing<[u8; 32]>, &'static str> {
