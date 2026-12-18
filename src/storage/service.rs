@@ -314,6 +314,8 @@ impl SqliteStore {
             resume_session_id.is_some(),
             admission.workspace.as_ref(),
         )?;
+        #[cfg(target_os = "linux")]
+        super::prepared::pin(&tx, &self.prepared, admission, &run_id)?;
         if let Some(retention_ms) = admission.retention_ms {
             if retention_ms <= 0 {
                 return Err(StorageError::InvalidInput("retention"));

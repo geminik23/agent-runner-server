@@ -1711,10 +1711,17 @@ pub(crate) fn owned_states(
 }
 
 fn lock_database(path: &Path) -> Result<(FileLock, PathBuf), ServiceError> {
+    lock_database_file(path, true)
+}
+
+pub(crate) fn lock_database_file(
+    path: &Path,
+    create: bool,
+) -> Result<(FileLock, PathBuf), ServiceError> {
     let database_file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .open(path)
         .map_err(|_| ServiceError::Unavailable)?;

@@ -26,6 +26,56 @@ fn secret(path: &Path) {
     }
 }
 
+#[test]
+fn offline_migration_requires_an_existing_supported_unlocked_database() {
+    use rusqlite::Connection;
+    let temp = tempdir().unwrap();
+    let config = temp.path().join("config.json");
+    let path = temp.path().join("runs.sqlite");
+    write_config(&config, &settings(8512));
+    secret(&temp.path().join("secret"));
+    let migrate = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_agent-runner-server"))
+            .arg("--config")
+            .arg(&config)
+            .args(["migrate", "--to", "2"])
+            .output()
+            .unwrap()
+    };
+    assert!(!migrate().status.success());
+    assert!(!path.exists());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    db.execute_batch("PRAGMA application_id=0x41525331; PRAGMA user_version=1;")
+        .unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    assert!(doctor(temp.path(), &["--storage"]).status.success());
+    let lock = fs::File::open(&path).unwrap();
+    lock.try_lock().unwrap();
+    assert!(!migrate().status.success());
+    assert_eq!(before, fs::read(&path).unwrap());
+    drop(lock);
+    let result = migrate();
+    assert!(result.status.success(), "{result:?}");
+    let after = fs::read(&path).unwrap();
+    assert!(migrate().status.success());
+    assert!(doctor(temp.path(), &["--storage"]).status.success());
+    assert_eq!(after, fs::read(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    db.execute_batch("DROP TABLE prepared_runs").unwrap();
+    drop(db);
+    let drift = fs::read(&path).unwrap();
+    assert!(!migrate().status.success());
+    assert_eq!(drift, fs::read(&path).unwrap());
+}
+
 fn doctor(dir: &Path, args: &[&str]) -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_agent-runner-server"))
         .env_clear()

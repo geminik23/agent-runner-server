@@ -13,12 +13,14 @@ use super::{
 
 // The earlier development lineage also used user_version 1. Never infer identity from that number alone.
 const APPLICATION_ID: i64 = 0x41525331;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const PREPARED_SCHEMA: &str = include_str!("../../migrations/0002_prepared_workspaces.sql");
 const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
 
 #[derive(PartialEq)]
 enum Schema {
     Empty,
+    V1,
     Current,
 }
 
@@ -48,18 +50,27 @@ fn schema(db: &Connection) -> Result<Schema, StorageError> {
                 Err(StorageError::InvalidDatabase)
             }
         }
-        (APPLICATION_ID, SCHEMA_VERSION) => {
-            // Derive the expected catalog from the same SQL used for creation, once per process.
-            static EXPECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-            if EXPECTED.get().is_none() {
+        (APPLICATION_ID, 1 | SCHEMA_VERSION) => {
+            // Keep both exact catalogs: a normal open must never upgrade an existing installation.
+            static V1: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            static V2: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            let (expected, kind) = if version == 1 {
+                (&V1, Schema::V1)
+            } else {
+                (&V2, Schema::Current)
+            };
+            if expected.get().is_none() {
                 let reference = Connection::open_in_memory()?;
                 reference.execute_batch(&INITIAL_SCHEMA.replace("\r\n", "\n"))?;
-                let _ = EXPECTED.set(definitions(&reference)?);
+                if version == SCHEMA_VERSION {
+                    reference.execute_batch(&PREPARED_SCHEMA.replace("\r\n", "\n"))?;
+                }
+                let _ = expected.set(definitions(&reference)?);
             }
-            if EXPECTED.get() != Some(&definitions(db)?) {
+            if expected.get() != Some(&definitions(db)?) {
                 return Err(StorageError::InvalidDatabase);
             }
-            Ok(Schema::Current)
+            Ok(kind)
         }
         (APPLICATION_ID, other) => Err(StorageError::UnsupportedSchema(other)),
         _ => Err(StorageError::InvalidDatabase),
@@ -71,9 +82,18 @@ fn initialize_schema(connection: &mut Connection) -> Result<(), StorageError> {
     if schema(&tx)? == Schema::Empty {
         tx.execute_batch(&INITIAL_SCHEMA.replace("\r\n", "\n"))?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        install_v2(&tx)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+fn install_v2(tx: &rusqlite::Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute_batch(&PREPARED_SCHEMA.replace("\r\n", "\n"))?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if schema(tx)? != Schema::Current {
+        return Err(StorageError::InvalidDatabase);
+    }
     Ok(())
 }
 
@@ -82,6 +102,8 @@ pub struct SqliteStore {
     pub(crate) capacity: super::capacity::CapacityPolicy,
     pub(super) input_policy: Option<super::inputs::InputPolicy>,
     pub(super) connection: Connection,
+    #[cfg(target_os = "linux")]
+    pub(super) prepared: std::collections::HashMap<String, super::prepared::Root>,
 }
 
 impl SqliteStore {
@@ -90,10 +112,27 @@ impl SqliteStore {
         Self::initialize(Connection::open(path)?)
     }
 
+    /// Called only while holding the service database lock. Do not create a missing database.
+    pub(crate) fn migrate_v2(path: &Path) -> Result<(), StorageError> {
+        let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        match schema(&tx)? {
+            Schema::V1 => install_v2(&tx)?,
+            Schema::Current => (),
+            Schema::Empty => return Err(StorageError::InvalidDatabase),
+        }
+        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(StorageError::InvalidDatabase);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Checks an existing database without initializing it, including for read-only diagnostic clients.
     pub fn verify_schema(connection: &Connection) -> Result<(), StorageError> {
         let tx = connection.unchecked_transaction()?;
-        if schema(&tx)? != Schema::Current {
+        if schema(&tx)? == Schema::Empty {
             return Err(StorageError::InvalidDatabase);
         }
         tx.commit()?;
@@ -137,11 +176,21 @@ impl SqliteStore {
             }
             _ => "database_unverified",
         })?;
-        Ok(Self {
-            connection,
-            capacity: Default::default(),
-            input_policy: None,
-        })
+        Self::require_static_installation(&connection).map_err(|_| "owner_unverified")?;
+        Ok(Self::from_connection(connection))
+    }
+
+    // An installation without configured roots cannot recover or claim their jobs.
+    fn require_static_installation(db: &Connection) -> Result<(), StorageError> {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == SCHEMA_VERSION
+            && db.query_row("SELECT EXISTS(SELECT 1 FROM prepared_roots)", [], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
+            return Err(StorageError::InvalidState);
+        }
+        Ok(())
     }
 
     /// Reject incompatible databases before owner acquisition or journal recovery.
@@ -150,12 +199,9 @@ impl SqliteStore {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let tx = connection.unchecked_transaction()?;
         schema(&tx)?;
+        Self::require_static_installation(&tx)?;
         tx.commit()?;
-        Ok(Self {
-            connection,
-            capacity: Default::default(),
-            input_policy: None,
-        })
+        Ok(Self::from_connection(connection))
     }
 
     /// Opens an isolated in-memory store.
@@ -169,11 +215,17 @@ impl SqliteStore {
         initialize_schema(&mut connection)?;
         connection.execute_batch("CREATE TEMP TABLE attempt_clock(attempt TEXT PRIMARY KEY, admitted INTEGER NOT NULL, claimed INTEGER) WITHOUT ROWID;
             CREATE TEMP TABLE group_limits(id TEXT PRIMARY KEY, max_concurrent INTEGER NOT NULL CHECK(max_concurrent > 0)) WITHOUT ROWID;")?;
-        Ok(Self {
+        Ok(Self::from_connection(connection))
+    }
+
+    fn from_connection(connection: Connection) -> Self {
+        Self {
             connection,
             capacity: Default::default(),
             input_policy: None,
-        })
+            #[cfg(target_os = "linux")]
+            prepared: Default::default(),
+        }
     }
 
     /// Creates a storage namespace without granting credentials or permissions.
@@ -431,6 +483,31 @@ pub(super) fn validate_skill(reference: &SkillRef) -> Result<(), StorageError> {
 #[cfg(test)]
 mod schema_tests {
     use super::*;
+    #[test]
+    fn migration_interruption_preserves_exact_v1_until_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let mut db = Connection::open(&path).unwrap();
+        db.execute_batch(&INITIAL_SCHEMA.replace("\r\n", "\n"))
+            .unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        let tx = db.transaction().unwrap();
+        install_v2(&tx).unwrap();
+        drop(tx);
+        assert!(schema(&db).unwrap() == Schema::V1);
+        db.execute_batch("DROP INDEX managed_workspace_capacity")
+            .unwrap();
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            SqliteStore::migrate_v2(&path),
+            Err(StorageError::InvalidDatabase)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     #[test]
     fn schema_initialization_is_atomic_even_when_storage_fills() {
         let mut db = Connection::open_in_memory().unwrap();

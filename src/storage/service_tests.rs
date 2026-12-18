@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::json;
 
-fn admission(key: &str) -> ServiceAdmission {
+pub(super) fn admission(key: &str) -> ServiceAdmission {
     ServiceAdmission {
         namespace: Namespace {
             owner_id: "owner".into(),
@@ -51,7 +51,7 @@ fn admission(key: &str) -> ServiceAdmission {
     }
 }
 
-fn success() -> Candidate {
+pub(super) fn success() -> Candidate {
     Candidate {
         facts: Default::default(),
         state: TerminalState::Succeeded,
@@ -1757,7 +1757,10 @@ fn workspace_admission(
 }
 
 #[cfg(target_os = "linux")]
-fn finish_before_launch(store: &mut SqliteStore, job: &crate::storage::service::ClaimedJob) {
+pub(super) fn finish_before_launch(
+    store: &mut SqliteStore,
+    job: &crate::storage::service::ClaimedJob,
+) {
     store
         .service_finish(
             job,
@@ -2483,6 +2486,67 @@ fn input_policy(ms: Option<i64>) -> super::inputs::InputPolicy {
         key: zeroize::Zeroizing::new([37; 32]),
         retention_ms: ms,
     }
+}
+
+#[test]
+fn migration_preserves_expired_input_replay_and_session_identity() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("v1.sqlite");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(&include_str!("../../migrations/0001_initial.sql").replace("\r\n", "\n"))
+        .unwrap();
+    old.execute_batch("PRAGMA application_id=0x41525331; PRAGMA user_version=1;")
+        .unwrap();
+    drop(old);
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(Some(10)))).unwrap();
+    let mut request = admission("before");
+    db.service_admit(&request).unwrap();
+    let job = db.service_claim(1000).unwrap().unwrap();
+    db.service_launch(&job, 1001).unwrap();
+    db.service_event(
+        &job,
+        "run.session",
+        b"{}",
+        Some(&SessionRef {
+            runtime: "dummy".into(),
+            state_realm: "dummy".into(),
+            native_id: "native".into(),
+        }),
+        8,
+    )
+    .unwrap();
+    db.service_finish(&job, &success(), 1003, 1024).unwrap();
+    db.run_retention_maintenance(1013).unwrap();
+    assert!(
+        db.connection
+            .query_row("SELECT purged FROM input_retention", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap()
+    );
+    assert_eq!(
+        db.connection
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(db);
+    SqliteStore::migrate_v2(&path).unwrap();
+    let mut db = SqliteStore::open(&path).unwrap();
+    db.configure_inputs(Some(input_policy(None))).unwrap();
+    assert!(
+        matches!(db.service_admit(&request), Ok(AdmissionOutcome::Existing(run)) if run.run_id == job.run_id)
+    );
+    request.normalized_request.push(1);
+    assert!(matches!(
+        db.service_admit(&request),
+        Err(StorageError::IdempotencyConflict)
+    ));
+    let mut resume = admission("after");
+    resume.resume_session_id = Some(job.session_id.clone());
+    assert!(
+        matches!(db.service_admit(&resume), Ok(AdmissionOutcome::Accepted(run)) if run.session_id == Some(job.session_id))
+    );
 }
 
 #[test]

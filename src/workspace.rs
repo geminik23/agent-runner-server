@@ -3,6 +3,8 @@
 #[cfg(all(test, target_os = "linux"))]
 mod file_lock_ownership;
 pub(crate) mod journal;
+#[cfg(target_os = "linux")]
+pub(crate) mod prepared;
 
 use std::{
     collections::HashMap,
@@ -363,6 +365,8 @@ pub(crate) enum Location {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspacePlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_ref: Option<String>,
     pub id: String,
     pub revision: String,
     pub access: WorkspaceAccess,
@@ -445,6 +449,18 @@ impl WorkspacePlan {
         session_id: &str,
         bound: Option<Directory>,
     ) -> Result<Directory, MaterializeError> {
+        #[cfg(target_os = "linux")]
+        if self.prepared_ref.is_none() {
+            // A root may have been reserved since this static plan was loaded.
+            let directory = match &self.location {
+                Location::Existing { directory }
+                | Location::Managed {
+                    root: directory, ..
+                } => directory,
+            };
+            prepared::reject_reserved_tree(&directory.path)
+                .map_err(|_| MaterializeError::NotCreated)?;
+        }
         match (&self.location, bound) {
             (Location::Existing { directory }, None) if directory.unchanged() => {
                 Ok(directory.clone())
@@ -576,6 +592,7 @@ impl WorkspaceRegistry {
                 }
             };
             let plan = WorkspacePlan {
+                prepared_ref: None,
                 id: entry.id.clone(),
                 revision: entry.revision,
                 access: entry.access,
@@ -625,6 +642,18 @@ impl WorkspaceRegistry {
     ) -> Result<OwnerLayout, ServiceError> {
         if !self.ownership_directory.unchanged() {
             return Err(ServiceError::InvalidConfiguration);
+        }
+        // Configuration parsing is shared with per-profile diagnostics. Check ownership here
+        // so one inaccessible workspace cannot mask the diagnostics of unrelated profiles.
+        #[cfg(target_os = "linux")]
+        for plan in self.entries.values() {
+            let directory = match &plan.location {
+                Location::Existing { directory }
+                | Location::Managed {
+                    root: directory, ..
+                } => directory,
+            };
+            prepared::reject_reserved_tree(&directory.path)?;
         }
         let database = database.map(DirectoryFile::inspect).transpose()?;
         let mut layout = OwnerLayout {
@@ -1177,7 +1206,7 @@ impl DirectoryFile {
     }
 }
 
-fn valid_id(value: &str) -> bool {
+pub(crate) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -1217,6 +1246,7 @@ mod tests {
                 ancestors: vec![(0x801, 42)],
             };
             let mut plan = WorkspacePlan {
+                prepared_ref: None,
                 id: "repo".into(),
                 revision: "v1".into(),
                 access: WorkspaceAccess::Exclusive,

@@ -511,6 +511,34 @@ impl PreparedServer {
             .collect::<Result<_, _>>()?;
         Ok(Self { common, profiles })
     }
+    /// Upgrades a stopped, previously initialized database after checking its configured owner and keys.
+    pub fn migrate_to_v2(self) -> Result<(), ServerError> {
+        self.migrate_stopped().map_err(ServerError::Service)
+    }
+
+    fn migrate_stopped(self) -> Result<(), crate::application::ServiceError> {
+        use crate::{
+            application::{ServiceError, lock_database_file, owned_states},
+            storage::SqliteStore,
+        };
+        let (guard, path) = lock_database_file(&self.common.database, false)?;
+        let mut store = SqliteStore::open_read_only(&path)?;
+        store.configure_inputs(self.common.inputs)?;
+        store.verify_capacity(&self.common.capacity)?;
+        if let Some(config) = self.common.workspaces {
+            let registry = WorkspaceRegistry::prepare(config, Path::new("."))?;
+            registry
+                .inspect_storage(&path, &owned_states(&self.profiles)?, &store)
+                .map_err(|_| ServiceError::InvalidConfiguration)?;
+        } else if store.has_unsettled_workspace_jobs()? {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+        drop(store);
+        SqliteStore::migrate_v2(&path)?;
+        guard.release()?;
+        Ok(())
+    }
+
     /// Opens offline maintenance over the configured database with the daemon's exclusive locks.
     pub fn maintenance(self) -> Result<crate::maintenance::Maintenance, ServerError> {
         crate::maintenance::Maintenance::open(

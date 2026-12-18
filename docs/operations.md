@@ -122,6 +122,16 @@ Native group signaling still takes precedence. Only an explicit opt-in, a succes
 
 ## Database compatibility
 
-The server initializes an empty database with the [initial schema](../migrations/0001_initial.sql) (`application_id=0x41525331`, `user_version=1`). An existing database must match both identifiers and the schema definitions. A development database can be incompatible even if it reports version 1. The server rejects incompatible databases without migrating or resetting them.
+The server initializes an empty database with the [initial schema](../migrations/0001_initial.sql) and [version 2 additions](../migrations/0002_prepared_workspaces.sql) (`application_id=0x41525331`, `user_version=2`). Existing supported version 1 databases continue to work **without automatic migration**. Both versions must match their exact schema definitions. A development database can be incompatible even if it reports version 1. The JSON configuration still uses `schema_version: 1`.
+
+**Older binaries that only support version 1 cannot open version 2.** To upgrade an existing installation, stop the daemon and all other writers, preserve a consistent backup of the installation described below, and use the original configuration and service account. Run these commands with the new binary:
+
+```sh
+agent-runner-server --config config.json doctor --storage
+agent-runner-server --config config.json migrate --to 2
+agent-runner-server --config config.json doctor --storage
+```
+
+Proceed only after a successful storage check. The migration takes the daemon's database lock, requires an existing supported database and commits the schema and version together. A repeat on a matching version 2 database is a no-op. If interrupted, keep the database and sidecars together, verify the stopped installation and retry only after recovery. There is no in-place downgrade. The migration alone does not enable dynamic workspace registration.
 
 For a fresh setup, use a separate database, ownership directory and independently provisioned CLI state. Do not change SQLite headers or remove ownership records to force a reset. Preserve the original database, workspace and native-state ownership records, journals and any request digest key together. Use the matching earlier build for older data; rolling back only the database can lose launch history.

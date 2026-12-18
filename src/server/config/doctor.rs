@@ -117,7 +117,10 @@ fn check_access(
         };
         let (status, reason) = if !accessible(path, if managed { write } else { read }) {
             ("failed", "workspace_access_denied")
-        } else if !path.canonicalize().is_ok_and(|p| cli.workspace_allowed(&p)) {
+        } else if !path.canonicalize().is_ok_and(|p| {
+            crate::workspace::prepared::reject_reserved_tree(&p).is_ok()
+                && cli.workspace_allowed(&p)
+        }) {
             ("failed", "unsupported_workspace_configuration")
         } else if managed {
             // Only the root exists before a managed session is materialized.
