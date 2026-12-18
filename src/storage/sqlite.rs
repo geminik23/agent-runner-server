@@ -13,7 +13,7 @@ use super::{
 
 // The earlier development lineage also used user_version 1. Never infer identity from that number alone.
 const APPLICATION_ID: i64 = 0x41525331;
-const SCHEMA_VERSION: i64 = 2;
+pub(super) const SCHEMA_VERSION: i64 = 2;
 const PREPARED_SCHEMA: &str = include_str!("../../migrations/0002_prepared_workspaces.sql");
 const INITIAL_SCHEMA: &str = include_str!("../../migrations/0001_initial.sql");
 
@@ -140,7 +140,10 @@ impl SqliteStore {
     }
 
     /// Only for an offline diagnostic. Immutable SQLite connections ignore hot journals and WAL.
-    pub(crate) fn diagnostic_snapshot(path: &Path) -> Result<Self, &'static str> {
+    pub(crate) fn diagnostic_snapshot(
+        path: &Path,
+        registry: Option<&crate::workspace::WorkspaceRegistry>,
+    ) -> Result<Self, &'static str> {
         use std::fmt::Write;
         let path = path.canonicalize().map_err(|_| "database_unavailable")?;
         let metadata = std::fs::metadata(&path).map_err(|_| "database_unavailable")?;
@@ -176,30 +179,73 @@ impl SqliteStore {
             }
             _ => "database_unverified",
         })?;
-        Self::require_static_installation(&connection).map_err(|_| "owner_unverified")?;
+        Self::check_roots(&connection, registry, true).map_err(|_| "owner_unverified")?;
         Ok(Self::from_connection(connection))
     }
 
     // An installation without configured roots cannot recover or claim their jobs.
-    fn require_static_installation(db: &Connection) -> Result<(), StorageError> {
+    fn check_roots(
+        db: &Connection,
+        registry: Option<&crate::workspace::WorkspaceRegistry>,
+        diagnostic: bool,
+    ) -> Result<(), StorageError> {
         let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version == SCHEMA_VERSION
-            && db.query_row("SELECT EXISTS(SELECT 1 FROM prepared_roots)", [], |row| {
-                row.get::<_, bool>(0)
-            })?
-        {
-            return Err(StorageError::InvalidState);
+        if version != SCHEMA_VERSION {
+            #[cfg(target_os = "linux")]
+            if version == 1 && registry.is_some_and(|r| !r.prepared.is_empty()) {
+                return Err(StorageError::UnsupportedSchema(1));
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if diagnostic && let Some(registry) = registry {
+            for (id, (_, root)) in &registry.prepared {
+                if crate::workspace::prepared::Anchor::has_evidence(root)
+                    && !db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM prepared_roots WHERE workspace_id=?1)",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Err(StorageError::InvalidState);
+                }
+            }
+        }
+        let mut stmt = db.prepare("SELECT workspace_id,identity,witness FROM prepared_roots")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let registry = registry
+                .filter(|r| r.is_prepared(&id))
+                .ok_or(StorageError::InvalidState)?;
+            #[cfg(target_os = "linux")]
+            if diagnostic {
+                let (policy, root) = &registry.prepared[&id];
+                crate::workspace::prepared::Anchor::inspect(
+                    root,
+                    Path::new(db.path().ok_or(StorageError::InvalidDatabase)?),
+                    &registry.ownership_directory,
+                    &id,
+                    &policy.namespace,
+                    &row.get::<_, Vec<u8>>(1)?,
+                    &row.get::<_, String>(2)?,
+                )
+                .map_err(|_| StorageError::InvalidState)?;
+            }
         }
         Ok(())
     }
 
     /// Reject incompatible databases before owner acquisition or journal recovery.
     /// A fresh service may have only created the empty file for its exclusive lock.
-    pub(crate) fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+    pub(crate) fn open_read_only(
+        path: &Path,
+        registry: Option<&crate::workspace::WorkspaceRegistry>,
+    ) -> Result<Self, StorageError> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let tx = connection.unchecked_transaction()?;
         schema(&tx)?;
-        Self::require_static_installation(&tx)?;
+        Self::check_roots(&tx, registry, false)?;
         tx.commit()?;
         Ok(Self::from_connection(connection))
     }

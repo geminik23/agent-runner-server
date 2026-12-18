@@ -251,6 +251,11 @@ pub enum StorageError {
     SessionBusy,
     SessionIncompatible,
     QueueFull,
+    WorkspaceCapacity,
+    WorkspaceHistoryCapacity,
+    WorkspaceReleased,
+    WorkspaceInUse,
+    WorkspaceUnverified,
     AlreadyTerminal,
     InvalidState,
     InvalidDatabase,
@@ -284,6 +289,15 @@ impl fmt::Display for StorageError {
                 formatter.write_str("session is incompatible with the profile or workspace")
             }
             Self::QueueFull => formatter.write_str("execution queue is full"),
+            Self::WorkspaceCapacity => formatter.write_str("active workspace capacity reached"),
+            Self::WorkspaceHistoryCapacity => {
+                formatter.write_str("workspace registration history is full")
+            }
+            Self::WorkspaceReleased => formatter.write_str("workspace was released"),
+            Self::WorkspaceInUse => formatter.write_str("workspace still in use"),
+            Self::WorkspaceUnverified => {
+                formatter.write_str("workspace identity or recovery evidence unavailable")
+            }
             Self::AlreadyTerminal => formatter.write_str("run is already terminal"),
             Self::InvalidState => {
                 formatter.write_str("operation is not valid in the current state")

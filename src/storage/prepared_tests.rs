@@ -53,12 +53,10 @@ impl Fixture {
         }
     }
     fn attach(&self, store: &mut SqliteStore, policy: Policy) -> Result<(), StorageError> {
-        // Exercise the storage protocol without mounting a filesystem on the developer's host.
-        store.attach_root(
+        store.attach_prepared(
             policy,
             Directory::inspect(&self.root).unwrap(),
             &self.ownership,
-            true,
         )
     }
     fn open(&self) -> SqliteStore {
@@ -92,14 +90,7 @@ impl Fixture {
 fn ownership_survives_stopped_installation_and_prevents_static_reentry() {
     let f = Fixture::new();
     let mut raw = SqliteStore::open(&f.db).unwrap();
-    assert!(
-        raw.attach_prepared(
-            f.policy(),
-            Directory::inspect(&f.root).unwrap(),
-            &f.ownership
-        )
-        .is_err()
-    );
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o755)).unwrap();
     let active = f.open();
     assert!(f.attach(&mut raw, f.policy()).is_err());
     drop(active);
@@ -128,6 +119,20 @@ fn ownership_survives_stopped_installation_and_prevents_static_reentry() {
         );
     }
     f.attach(&mut raw, f.policy()).unwrap();
+}
+
+#[test]
+fn ordinary_directories_keep_their_modes_and_untrusted_writers_are_rejected() {
+    for mode in [0o700, 0o755, 0o777] {
+        let f = Fixture::new();
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(mode)).unwrap();
+        let mut db = SqliteStore::open(&f.db).unwrap();
+        assert_eq!(f.attach(&mut db, f.policy()).is_ok(), mode != 0o777);
+        assert_eq!(
+            fs::metadata(&f.root).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
 }
 
 #[test]
@@ -168,7 +173,7 @@ fn a_static_daemon_cannot_claim_or_recover_jobs_without_their_root() {
     drop(store);
     assert!(crate::application::open_owned_store(&f.db, None, &[], None).is_err());
     assert!(matches!(
-        SqliteStore::diagnostic_snapshot(&f.db),
+        SqliteStore::diagnostic_snapshot(&f.db, None),
         Err("owner_unverified")
     ));
     let mut store = f.open();
@@ -208,7 +213,7 @@ fn registration_replay_conflicts_limits_and_no_run_release() {
     ));
     assert!(matches!(
         store.register_prepared(&f.ns, "analysis", "c", "c", None),
-        Err(StorageError::QueueFull)
+        Err(StorageError::WorkspaceCapacity)
     ));
     let mut foreign = f.ns.clone();
     foreign.owner_id = "other".into();
@@ -248,7 +253,7 @@ fn registration_replay_conflicts_limits_and_no_run_release() {
     store.release_prepared(&f.ns, "analysis", &b, true).unwrap();
     assert!(matches!(
         store.register_prepared(&f.ns, "analysis", "d", "d", None),
-        Err(StorageError::QueueFull)
+        Err(StorageError::WorkspaceHistoryCapacity)
     ));
     assert!(matches!(
         store.register_prepared(&f.ns, "analysis", "again", "a", None),
@@ -295,6 +300,64 @@ fn replacement_alias_escape_and_stale_admission_are_rejected() {
 }
 
 #[test]
+fn idle_registration_can_be_returned_but_not_run_after_policy_change() {
+    let f = Fixture::new();
+    let mut db = f.open();
+    let a = f.register(&mut db, "a");
+    drop(db);
+    let mut db = SqliteStore::open(&f.db).unwrap();
+    let mut policy = f.policy();
+    policy.revision = "p2".into();
+    f.attach(&mut db, policy).unwrap();
+    assert!(matches!(
+        db.resolve_prepared(&f.ns, "analysis", &a),
+        Err(StorageError::SessionIncompatible)
+    ));
+    assert!(
+        db.release_prepared(&f.ns, "analysis", &a, true)
+            .unwrap()
+            .released
+    );
+}
+
+#[test]
+fn queued_stops_and_recovery_settle_without_worker() {
+    for cause in 0..3 {
+        let f = Fixture::new();
+        let mut db = f.open();
+        let a = f.register(&mut db, "a");
+        let AdmissionOutcome::Accepted(run) = db.service_admit(&f.request(&db, "q", &a)).unwrap()
+        else {
+            panic!()
+        };
+        match cause {
+            0 => {
+                db.service_stop(
+                    &f.ns,
+                    &run.run_id,
+                    crate::storage::service::StopCause::Cancelled,
+                    1001,
+                )
+                .unwrap();
+            }
+            1 => {
+                db.service_deadline_maintenance(11000).unwrap();
+            }
+            _ => {
+                drop(db);
+                db = f.open();
+                db.service_recover(11000).unwrap();
+            }
+        }
+        assert!(
+            db.release_prepared(&f.ns, "analysis", &a, true)
+                .unwrap()
+                .released
+        );
+    }
+}
+
+#[test]
 fn admission_and_release_serialize_both_orders_and_preserve_replay() {
     let f = Fixture::new();
     let mut store = f.open();
@@ -310,13 +373,24 @@ fn admission_and_release_serialize_both_orders_and_preserve_replay() {
     ));
     assert!(matches!(
         store.release_prepared(&f.ns, "analysis", &a, true),
-        Err(StorageError::SessionBusy)
+        Err(StorageError::WorkspaceInUse)
     ));
     drop(store);
     let mut store = f.open();
-    assert!(store.prepared_status(&f.ns, "analysis", &a).unwrap().1);
+    assert_eq!(
+        store.prepared_status(&f.ns, "analysis", &a).unwrap().1,
+        ["queued"]
+    );
     let job = store.service_claim(1000).unwrap().unwrap();
-    assert!(store.settle_prepared_use(&f.ns, &job.run_id).is_err());
+    store.settle_prepared_use(&f.ns, &job.run_id).unwrap();
+    assert_eq!(
+        store
+            .connection
+            .query_row("SELECT settled FROM prepared_runs", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     assert!(store.release_prepared(&f.ns, "analysis", &a, true).is_err());
     finish_before_launch(&mut store, &job);
     assert!(store.release_prepared(&f.ns, "analysis", &a, true).is_err());
@@ -327,7 +401,7 @@ fn admission_and_release_serialize_both_orders_and_preserve_replay() {
     let mut store = f.open();
     assert!(matches!(
         store.service_admit(&stale),
-        Err(StorageError::SessionIncompatible)
+        Err(StorageError::WorkspaceReleased)
     ));
     assert!(
         matches!(store.service_admit(&first),Ok(AdmissionOutcome::Existing(run)) if run.run_id==job.run_id)
@@ -382,7 +456,10 @@ fn shared_generation_serializes_and_an_idle_session_ends_only_on_release() {
     resume.resume_session_id = None;
     resume.resume_native_id = Some("native".into());
     assert!(store.service_admit(&resume).is_err());
-    assert!(store.prepared_status(&f.ns, "analysis", &b).unwrap().1);
+    assert_eq!(
+        store.prepared_status(&f.ns, "analysis", &b).unwrap().1,
+        ["running"]
+    );
     finish_before_launch(&mut store, &independent);
 }
 

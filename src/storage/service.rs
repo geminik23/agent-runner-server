@@ -1423,6 +1423,18 @@ fn finish_tx(
             params![namespace.owner_id, namespace.client_id, run_id],
         )?;
     }
+    // A waiting job has no worker to acknowledge its directory after cancel or expiry.
+    if state == "queued"
+        && !spawn
+        && !workspace_uncertain
+        && tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?
+            == super::sqlite::SCHEMA_VERSION
+    {
+        tx.execute(
+            "UPDATE prepared_runs SET settled=1 WHERE owner_id=?1 AND client_id=?2 AND run_id=?3",
+            params![namespace.owner_id, namespace.client_id, run_id],
+        )?;
+    }
     super::completion::enqueue_terminal(tx, namespace, run_id, terminal.as_str(), cleanup, now_ms)?;
     let retention: Option<i64> = tx
         .query_row(

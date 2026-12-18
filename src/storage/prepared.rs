@@ -6,6 +6,7 @@ use crate::workspace::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{collections::HashMap, path::Path};
 
+#[derive(Clone)]
 pub(crate) struct Policy {
     pub id: String,
     pub revision: String,
@@ -17,8 +18,6 @@ pub(crate) struct Policy {
 pub(super) struct Root {
     policy: Policy,
     anchor: Anchor,
-    #[cfg(test)]
-    fixture: bool,
     healthy: bool,
 }
 
@@ -29,7 +28,7 @@ pub(crate) struct Registration {
 }
 
 fn unavailable<T>(_: T) -> StorageError {
-    StorageError::InvalidState
+    StorageError::WorkspaceUnverified
 }
 
 impl Root {
@@ -38,14 +37,7 @@ impl Root {
             return Err(StorageError::NotFound);
         }
         if !self.healthy {
-            return Err(StorageError::InvalidState);
-        }
-        #[cfg(test)]
-        let fixture = self.fixture;
-        #[cfg(not(test))]
-        let fixture = false;
-        if !fixture {
-            Anchor::require_isolated_mount(&self.anchor.root).map_err(unavailable)?;
+            return Err(StorageError::WorkspaceUnverified);
         }
         let token: String = db.query_row(
             "SELECT witness FROM prepared_roots WHERE workspace_id=?1 AND identity=?2",
@@ -79,21 +71,30 @@ impl Root {
         Ok(())
     }
 
-    fn plan(&self, db: &Connection, reference: &str) -> Result<WorkspacePlan, StorageError> {
+    fn plan(
+        &self,
+        db: &Connection,
+        reference: &str,
+        for_execution: bool,
+    ) -> Result<WorkspacePlan, StorageError> {
         let (name, binding): (String, Option<Vec<u8>>) = db.query_row(
             "SELECT directory,binding FROM prepared_workspaces WHERE workspace_id=?1 AND workspace_ref=?2",
             params![self.policy.id, reference],
             |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?.ok_or(StorageError::NotFound)?;
-        let binding = binding.ok_or(StorageError::SessionIncompatible)?;
-        let directory: Directory = serde_json::from_slice(&binding).map_err(unavailable)?;
+        let binding = binding.ok_or(StorageError::WorkspaceReleased)?;
+        let (revision, directory): (String, Directory) =
+            serde_json::from_slice(&binding).map_err(unavailable)?;
+        if for_execution && revision != self.policy.revision {
+            return Err(StorageError::SessionIncompatible);
+        }
         if self.anchor.child(&name).map_err(unavailable)? != directory {
-            return Err(StorageError::InvalidState);
+            return Err(StorageError::WorkspaceUnverified);
         }
         Ok(WorkspacePlan {
             prepared_ref: Some(reference.into()),
             id: self.policy.id.clone(),
-            revision: self.policy.revision.clone(),
+            revision,
             access: WorkspaceAccess::Exclusive,
             location: Location::Existing { directory },
         })
@@ -106,23 +107,6 @@ impl SqliteStore {
         policy: Policy,
         root: Directory,
         ownership: &Directory,
-    ) -> Result<(), StorageError> {
-        Anchor::require_isolated_mount(&root).map_err(unavailable)?;
-        self.attach_root(
-            policy,
-            root,
-            ownership,
-            #[cfg(test)]
-            false,
-        )
-    }
-
-    fn attach_root(
-        &mut self,
-        policy: Policy,
-        root: Directory,
-        ownership: &Directory,
-        #[cfg(test)] fixture: bool,
     ) -> Result<(), StorageError> {
         let ns = &policy.namespace;
         super::sqlite::validate_namespace(ns)?;
@@ -155,7 +139,6 @@ impl SqliteStore {
             Path::new(&database),
             ownership,
             &policy.id,
-            &policy.revision,
             ns,
             stored.is_none(),
         )
@@ -183,8 +166,6 @@ impl SqliteStore {
             Root {
                 policy,
                 anchor,
-                #[cfg(test)]
-                fixture,
                 healthy: true,
             },
         );
@@ -232,8 +213,11 @@ impl SqliteStore {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if total >= root.policy.max_history || active >= root.policy.max_active {
-            return Err(StorageError::QueueFull);
+        if total >= root.policy.max_history {
+            return Err(StorageError::WorkspaceHistoryCapacity);
+        }
+        if active >= root.policy.max_active {
+            return Err(StorageError::WorkspaceCapacity);
         }
         let child = root.anchor.child(name).map_err(unavailable)?;
         let identity = format!("{:x}:{:x}", child.device, child.inode);
@@ -244,7 +228,7 @@ impl SqliteStore {
         )? {
             return Err(StorageError::IdempotencyConflict);
         }
-        let binding = serde_json::to_vec(&child).map_err(unavailable)?;
+        let binding = serde_json::to_vec(&(&root.policy.revision, &child)).map_err(unavailable)?;
         let reference: String = tx.query_row(
             "INSERT INTO prepared_workspaces(workspace_ref,workspace_id,owner_id,client_id,registration_key,directory,preparation_revision,binding,physical_id)
              VALUES ('ws_'||lower(hex(randomblob(16))),?1,?2,?3,?4,?5,?6,?7,?8) RETURNING workspace_ref",
@@ -266,7 +250,39 @@ impl SqliteStore {
     ) -> Result<WorkspacePlan, StorageError> {
         let root = self.prepared.get(id).ok_or(StorageError::NotFound)?;
         root.verify(&self.connection, ns)?;
-        root.plan(&self.connection, reference)
+        root.plan(&self.connection, reference, true)
+    }
+
+    pub(crate) fn prepared_policy(
+        &self,
+        ns: &Namespace,
+        reference: &str,
+    ) -> Result<String, StorageError> {
+        if self.prepared.is_empty() {
+            return Err(StorageError::NotFound);
+        }
+        self.connection.query_row(
+            "SELECT workspace_id FROM prepared_workspaces WHERE owner_id=?1 AND client_id=?2 AND workspace_ref=?3",
+            params![ns.owner_id, ns.client_id, reference],
+            |r| r.get(0),
+        ).optional()?.ok_or(StorageError::NotFound)
+    }
+
+    pub(crate) fn prepared_run_plan(
+        &self,
+        ns: &Namespace,
+        run: &str,
+        id: &str,
+        execute: bool,
+    ) -> Result<WorkspacePlan, StorageError> {
+        let root = self.prepared.get(id).ok_or(StorageError::NotFound)?;
+        root.verify(&self.connection, ns)?;
+        let reference: String = self.connection.query_row(
+            "SELECT workspace_ref FROM prepared_runs WHERE owner_id=?1 AND client_id=?2 AND run_id=?3",
+            params![ns.owner_id,ns.client_id,run],
+            |r|r.get(0),
+        ).optional()?.ok_or(StorageError::NotFound)?;
+        root.plan(&self.connection, &reference, execute)
     }
 
     pub(crate) fn prepared_status(
@@ -274,11 +290,15 @@ impl SqliteStore {
         ns: &Namespace,
         id: &str,
         reference: &str,
-    ) -> Result<(Registration, bool), StorageError> {
+    ) -> Result<(Registration, Vec<String>), StorageError> {
         let root = self.prepared.get(id).ok_or(StorageError::NotFound)?;
         let tx = self.connection.unchecked_transaction()?;
         root.verify(&tx, ns)?;
-        status(&tx, id, reference)
+        let (entry, mut reasons) = status(&tx, id, reference)?;
+        if !entry.released && root.plan(&tx, reference, false).is_err() {
+            reasons.push("identity_unverified".into());
+        }
+        Ok((entry, reasons))
     }
 
     pub(crate) fn release_prepared(
@@ -300,10 +320,10 @@ impl SqliteStore {
         if entry.released {
             return Ok(entry);
         }
-        if busy {
-            return Err(StorageError::SessionBusy);
+        if !busy.is_empty() {
+            return Err(StorageError::WorkspaceInUse);
         }
-        root.plan(&tx, reference)?;
+        root.plan(&tx, reference, false)?;
         if tx.execute(
             "UPDATE prepared_workspaces SET binding=NULL,physical_id=NULL WHERE workspace_ref=?1 AND binding IS NOT NULL",
             [reference],
@@ -315,13 +335,25 @@ impl SqliteStore {
         Ok(entry)
     }
 
+    /// Only after exclusive recovery or offline maintenance has reconciled the journals.
+    pub(crate) fn reconcile_prepared_uses(&mut self) -> Result<(), StorageError> {
+        if !self.prepared.is_empty() {
+            self.connection.execute("UPDATE prepared_runs AS p SET settled=1 WHERE settled=0 AND EXISTS (
+                SELECT 1 FROM workspace_settlements z JOIN run_workspaces w USING(owner_id,client_id,run_id)
+                JOIN runs r USING(owner_id,client_id,run_id)
+                WHERE z.owner_id=p.owner_id AND z.client_id=p.client_id AND z.run_id=p.run_id AND NOT w.held AND NOT w.uncertain
+                AND r.state IN ('succeeded','failed','cancelled','timed_out','interrupted'))",[])?;
+        }
+        Ok(())
+    }
+
     /// Only the owner of the completed file tasks and journal settlement may acknowledge use.
     pub(crate) fn settle_prepared_use(
         &mut self,
         ns: &Namespace,
         run_id: &str,
     ) -> Result<(), StorageError> {
-        let changed = self.connection.execute(
+        self.connection.execute(
             "UPDATE prepared_runs SET settled=1
             WHERE owner_id=?1 AND client_id=?2 AND run_id=?3 AND EXISTS (
                 SELECT 1 FROM workspace_settlements z JOIN run_workspaces w USING(owner_id,client_id,run_id)
@@ -330,9 +362,6 @@ impl SqliteStore {
                 AND r.state IN ('succeeded','failed','cancelled','timed_out','interrupted'))",
             params![ns.owner_id, ns.client_id, run_id],
         )?;
-        if changed != 1 {
-            return Err(StorageError::InvalidState);
-        }
         Ok(())
     }
 }
@@ -341,22 +370,26 @@ fn status(
     db: &Connection,
     id: &str,
     reference: &str,
-) -> Result<(Registration, bool), StorageError> {
+) -> Result<(Registration, Vec<String>), StorageError> {
     let released: bool = db.query_row(
         "SELECT binding IS NULL FROM prepared_workspaces WHERE workspace_id=?1 AND workspace_ref=?2",
         params![id, reference],
         |r| r.get(0),
     ).optional()?.ok_or(StorageError::NotFound)?;
-    let busy = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM prepared_runs p
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT CASE WHEN r.state='queued' THEN 'queued'
+          WHEN r.state IN ('preparing','running','validating') THEN 'running'
+          WHEN w.uncertain IS NOT 0 OR w.held IS NOT 0 OR s.session_id IS NULL OR s.reserved_run_id=p.run_id THEN 'recovery_required'
+          ELSE 'unsettled' END FROM prepared_runs p
         LEFT JOIN runs r USING(owner_id,client_id,run_id)
         LEFT JOIN sessions s ON s.owner_id=r.owner_id AND s.client_id=r.client_id AND s.session_id=r.session_id
         LEFT JOIN run_workspaces w ON w.owner_id=p.owner_id AND w.client_id=p.client_id AND w.run_id=p.run_id
         WHERE p.workspace_ref=?1 AND (NOT p.settled OR w.held IS NOT 0 OR w.uncertain IS NOT 0
-        OR s.session_id IS NULL OR s.reserved_run_id IS NOT NULL OR r.state IN ('queued','preparing','running','validating')))",
-        [reference],
-        |r| r.get(0),
+        OR s.session_id IS NULL OR s.reserved_run_id=p.run_id OR r.state IN ('queued','preparing','running','validating')) ORDER BY 1",
     )?;
+    let busy = stmt
+        .query_map([reference], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
     Ok((
         Registration {
             reference: reference.into(),
@@ -404,7 +437,7 @@ pub(super) fn pin(
         .ok_or(StorageError::NotFound)?;
     let ns = &admission.namespace;
     root.verify(tx, ns)?;
-    if plan != Some(&root.plan(tx, reference)?) {
+    if plan != Some(&root.plan(tx, reference, true)?) {
         return Err(StorageError::SessionIncompatible);
     }
     tx.execute(

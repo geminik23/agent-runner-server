@@ -16,6 +16,7 @@ The project began as a server-side use case for the [`ai-agents`](https://github
 
 - **Recover a lost receipt.** The server records a run in SQLite before acknowledging it. Repeat the same request with the same key in the same client namespace to recover its ID, even across REST and MCP.
 - **Use one API for different agents.** Your application selects an approved profile and workspace instead of constructing commands and passing credentials to each CLI.
+- **Use a prepared directory.** [Register an ordinary folder](docs/api.md#prepared-workspaces) without restarting the server, run agents there and release it without deleting its contents.
 - **Continue a conversation.** Resume a registered session with a new request. Conflicting workspaces wait; independent ones can run in parallel.
 - **Inspect what happened.** The server supervises timeouts, cancellation and cleanup. Read the result and execution evidence before deciding what to do next.
 

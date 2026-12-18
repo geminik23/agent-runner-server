@@ -27,12 +27,26 @@ pub enum WorkspaceAccess {
     Exclusive,
 }
 
-/// Selects a trusted existing directory or a root for managed session directories.
+/// Selects a static directory, a session directory factory, or a policy for external directories.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceLocation {
-    Existing { path: PathBuf },
-    Managed { root: PathBuf, max_sessions: usize },
+    Existing {
+        path: PathBuf,
+    },
+    Managed {
+        root: PathBuf,
+        max_sessions: usize,
+    },
+    /// An operator-approved parent, never the working directory of a run.
+    #[cfg(target_os = "linux")]
+    Prepared {
+        root: PathBuf,
+        owner_id: String,
+        client_id: String,
+        max_active: u32,
+        max_history: u32,
+    },
 }
 
 /// Registers one workspace under an operator-controlled identifier and revision.
@@ -60,6 +74,8 @@ impl WorkspaceConfig {
             match &mut entry.location {
                 WorkspaceLocation::Existing { path } => *path = root.join(&*path),
                 WorkspaceLocation::Managed { root: managed, .. } => *managed = root.join(&*managed),
+                #[cfg(target_os = "linux")]
+                WorkspaceLocation::Prepared { root: parent, .. } => *parent = root.join(&*parent),
             }
         }
     }
@@ -124,6 +140,15 @@ impl Directory {
                 ancestors,
             })
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn overlaps(&self, other: &Self) -> bool {
+        self.ancestors.contains(&(other.device, other.inode))
+            || other.ancestors.contains(&(self.device, self.inode))
+            || (self.device == other.device
+                && (self.resource_path.starts_with(&other.resource_path)
+                    || other.resource_path.starts_with(&self.resource_path)))
     }
 
     pub(crate) fn unchanged(&self) -> bool {
@@ -556,8 +581,10 @@ fn create_managed_directory(
 /// A prepared registry of canonical paths controlled by the service operator.
 #[derive(Clone)]
 pub(crate) struct WorkspaceRegistry {
-    ownership_directory: Directory,
+    pub(crate) ownership_directory: Directory,
     entries: HashMap<String, WorkspacePlan>,
+    #[cfg(target_os = "linux")]
+    pub(crate) prepared: HashMap<String, (crate::storage::prepared::Policy, Directory)>,
 }
 
 impl WorkspaceRegistry {
@@ -568,11 +595,53 @@ impl WorkspaceRegistry {
         let ownership_directory = Directory::inspect(&root.join(config.ownership_directory))?;
         private_directory(&ownership_directory.path)?;
         let mut entries = HashMap::new();
+        #[cfg(target_os = "linux")]
+        let mut prepared = HashMap::new();
         for entry in config.entries {
             if !valid_id(&entry.id) || !valid_id(&entry.revision) {
                 return Err(ServiceError::InvalidConfiguration);
             }
+            #[cfg(target_os = "linux")]
+            if prepared.contains_key(&entry.id) {
+                return Err(ServiceError::InvalidConfiguration);
+            }
             let location = match entry.location {
+                #[cfg(target_os = "linux")]
+                WorkspaceLocation::Prepared {
+                    root: path,
+                    owner_id,
+                    client_id,
+                    max_active,
+                    max_history,
+                } => {
+                    if entries.contains_key(&entry.id)
+                        || entry.access != WorkspaceAccess::Exclusive
+                        || owner_id.is_empty()
+                        || client_id.is_empty()
+                        || !(1..=1_000_000).contains(&max_history)
+                        || !(1..=max_history).contains(&max_active)
+                    {
+                        return Err(ServiceError::InvalidConfiguration);
+                    }
+                    let path = root.join(path);
+                    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        return Err(ServiceError::InvalidConfiguration);
+                    }
+                    let directory = Directory::inspect(&path)?;
+                    prepared::check_root(&directory)?;
+                    let policy = crate::storage::prepared::Policy {
+                        id: entry.id.clone(),
+                        revision: entry.revision,
+                        namespace: crate::storage::Namespace {
+                            owner_id,
+                            client_id,
+                        },
+                        max_active,
+                        max_history,
+                    };
+                    prepared.insert(entry.id, (policy, directory));
+                    continue;
+                }
                 WorkspaceLocation::Existing { path } => Location::Existing {
                     directory: Directory::inspect(&root.join(path))?,
                 },
@@ -617,14 +686,104 @@ impl WorkspaceRegistry {
         }) {
             return Err(ServiceError::InvalidConfiguration);
         }
+        #[cfg(target_os = "linux")]
+        for (id, (_, root)) in &prepared {
+            if root.overlaps(&ownership_directory)
+                || prepared
+                    .iter()
+                    .any(|(other, (_, dir))| id != other && root.overlaps(dir))
+                || entries.values().any(|entry| {
+                    root.overlaps(match &entry.location {
+                        Location::Existing { directory } => directory,
+                        Location::Managed { root, .. } => root,
+                    })
+                })
+            {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+        }
         Ok(Self {
             ownership_directory,
             entries,
+            #[cfg(target_os = "linux")]
+            prepared,
         })
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<&WorkspacePlan> {
         self.entries.get(id)
+    }
+
+    pub(crate) fn is_prepared(&self, id: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.prepared.contains_key(id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_paths(
+        &self,
+        database: &Path,
+        states: &[(String, PathBuf, PathBuf)],
+    ) -> Result<(), ServiceError> {
+        if self.prepared.is_empty() {
+            return Ok(());
+        }
+        let parent = database
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = fs::canonicalize(parent).map_err(|_| ServiceError::InvalidConfiguration)?;
+        let resource = linux_resource_path_with_policy(&parent, false)?;
+        use std::os::unix::fs::MetadataExt;
+        let device = fs::metadata(&parent)
+            .map_err(|_| ServiceError::InvalidConfiguration)?
+            .dev();
+        for (_, root) in self.prepared.values() {
+            if !database.exists() && prepared::Anchor::has_evidence(root) {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+            if (root.device == device && resource.starts_with(&root.resource_path))
+                || fs::canonicalize(database).is_ok_and(|db| db.starts_with(&root.path))
+            {
+                return Err(ServiceError::InvalidConfiguration);
+            }
+            for (_, state, home) in states {
+                let state = Directory::inspect(state)?;
+                let home =
+                    fs::canonicalize(home).map_err(|_| ServiceError::InvalidConfiguration)?;
+                let state_owner = state
+                    .path
+                    .parent()
+                    .ok_or(ServiceError::InvalidConfiguration)?
+                    .join(".agent-runner-server-realms");
+                if root.overlaps(&state)
+                    || [home.join(".agent-runner-server-realms"), state_owner]
+                        .iter()
+                        .any(|path| root.path.starts_with(path) || path.starts_with(&root.path))
+                {
+                    return Err(ServiceError::InvalidConfiguration);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attach(
+        &self,
+        store: &mut crate::storage::SqliteStore,
+    ) -> Result<(), ServiceError> {
+        for (policy, root) in self.prepared.values() {
+            store.attach_prepared(policy.clone(), root.clone(), &self.ownership_directory)?;
+        }
+        Ok(())
     }
 
     /// A missing database must not be recreated over retained ownership evidence.
@@ -690,6 +849,14 @@ impl WorkspaceRegistry {
             };
             #[cfg(not(target_os = "linux"))]
             return Err(ServiceError::InvalidConfiguration);
+            #[cfg(target_os = "linux")]
+            if self.prepared.values().any(|(_, root)| {
+                root.device == home_resource.0
+                    && (home_resource.1.starts_with(&root.resource_path)
+                        || root.resource_path.starts_with(&home_resource.1))
+            }) {
+                return Err(ServiceError::InvalidConfiguration);
+            }
             if self.entries.values().any(|entry| {
                 let directory = match &entry.location {
                     Location::Existing { directory } => directory,
@@ -706,6 +873,14 @@ impl WorkspaceRegistry {
                 .parent()
                 .ok_or(ServiceError::InvalidConfiguration)?;
             let owner_resource = state_parent.join(".agent-runner-server-realms");
+            #[cfg(target_os = "linux")]
+            if self.prepared.values().any(|(_, root)| {
+                root.device == state.device
+                    && (owner_resource.starts_with(&root.resource_path)
+                        || root.resource_path.starts_with(&owner_resource))
+            }) {
+                return Err(ServiceError::InvalidConfiguration);
+            }
             if self.entries.values().any(|entry| {
                 let directory = match &entry.location {
                     Location::Existing { directory } => directory,

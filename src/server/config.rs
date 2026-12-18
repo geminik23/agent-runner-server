@@ -116,6 +116,8 @@ struct ClientSettings {
     scopes: Vec<Scope>,
     profiles: Vec<String>,
     #[serde(default)]
+    managed_workspace_ids: Vec<String>,
+    #[serde(default)]
     destinations: Vec<String>,
     #[serde(default)]
     reconciliation_destinations: Vec<String>,
@@ -364,6 +366,18 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
         .clients
         .into_iter()
         .map(|c| {
+            #[cfg(target_os = "linux")]
+            for id in &c.managed_workspace_ids {
+                let policy = workspaces
+                    .as_ref()
+                    .and_then(|cfg| cfg.entries.iter().find(|entry| entry.id == *id));
+                if !matches!(policy.map(|entry| &entry.location),
+                    Some(crate::workspace::WorkspaceLocation::Prepared {owner_id,client_id,..})
+                    if *owner_id == c.owner_id && *client_id == c.client_id)
+                {
+                    return Err("invalid_workspace_grant");
+                }
+            }
             let secret = read_secret(&root.join(c.secret_file))?;
             if inputs.as_ref().is_some_and(|p| {
                 bool::from(subtle::ConstantTimeEq::ct_eq(
@@ -384,6 +398,7 @@ fn load_common(path: &Path) -> Result<(Common, Vec<ProfileSettings>), String> {
                 c.profiles,
             )
             .with_generation(c.generation)
+            .with_managed_workspace_ids(c.managed_workspace_ids)
             .with_destinations(c.destinations)
             .with_reconciliation_destinations(c.reconciliation_destinations))
         })
@@ -522,13 +537,20 @@ impl PreparedServer {
             storage::SqliteStore,
         };
         let (guard, path) = lock_database_file(&self.common.database, false)?;
-        let mut store = SqliteStore::open_read_only(&path)?;
+        let registry = self
+            .common
+            .workspaces
+            .map(|config| WorkspaceRegistry::prepare(config, Path::new(".")))
+            .transpose()?;
+        let mut store = SqliteStore::open_read_only(&path, registry.as_ref())?;
         store.configure_inputs(self.common.inputs)?;
         store.verify_capacity(&self.common.capacity)?;
-        if let Some(config) = self.common.workspaces {
-            let registry = WorkspaceRegistry::prepare(config, Path::new("."))?;
+        if let Some(registry) = registry {
+            let states = owned_states(&self.profiles)?;
+            #[cfg(target_os = "linux")]
+            registry.check_paths(&path, &states)?;
             registry
-                .inspect_storage(&path, &owned_states(&self.profiles)?, &store)
+                .inspect_storage(&path, &states, &store)
                 .map_err(|_| ServiceError::InvalidConfiguration)?;
         } else if store.has_unsettled_workspace_jobs()? {
             return Err(ServiceError::InvalidConfiguration);

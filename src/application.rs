@@ -634,9 +634,10 @@ impl RunService {
         });
         if let Err(error) = database
             .call(move |store| {
-                store
-                    .service_recover(ServiceClock::Wall)
-                    .map_err(Into::into)
+                store.service_recover(ServiceClock::Wall)?;
+                #[cfg(target_os = "linux")]
+                store.reconcile_prepared_uses()?;
+                Ok(())
             })
             .await
         {
@@ -837,10 +838,19 @@ impl RunHandle {
                             {
                                 return Err(AccessError::Forbidden);
                             }
-                            let workspace = workspaces
-                                .as_ref()
-                                .and_then(|registry| registry.get(approved.workspace_id()))
-                                .cloned();
+                            let id = approved.workspace_id();
+                            let workspace = match request.workspace_ref.as_deref() {
+                                #[cfg(target_os = "linux")]
+                                Some(reference)
+                                    if workspaces.as_ref().is_some_and(|r| r.is_prepared(id)) =>
+                                {
+                                    Some(store.resolve_prepared(namespace, id, reference)?)
+                                }
+                                None if !workspaces.as_ref().is_some_and(|r| r.is_prepared(id)) => {
+                                    workspaces.as_ref().and_then(|r| r.get(id)).cloned()
+                                }
+                                _ => return Err(AccessError::InvalidRequest),
+                            };
                             if (profile.backend.requires_workspace() && workspace.is_none())
                                 || workspace.as_ref().is_some_and(|value| {
                                     value.access == WorkspaceAccess::SharedRead
@@ -1110,9 +1120,23 @@ impl RunHandle {
         client: &AuthenticatedClient,
     ) -> Result<Vec<(crate::access::ProfileGrant, ExecutionMetadata)>, ServiceError> {
         self.ensure_available()?;
-        self.shared
-            .access
-            .allowed_profiles(client)?
+        let mut grants = self.shared.access.allowed_profiles(client)?;
+        #[cfg(target_os = "linux")]
+        if let Some(registry) = &self.shared.workspaces
+            && !registry.prepared.is_empty()
+        {
+            let ns = self.shared.access.identity(client)?.namespace;
+            for grant in &mut grants {
+                grant.workspaces.retain(|id| {
+                    registry
+                        .prepared
+                        .get(id)
+                        .is_none_or(|(p, _)| p.namespace == ns)
+                });
+            }
+            grants.retain(|grant| !grant.workspaces.is_empty());
+        }
+        grants
             .into_iter()
             .map(|grant| {
                 let profile = self
@@ -1330,12 +1354,125 @@ struct SkillDefaultsArgs {
     skills: Vec<crate::storage::SkillRef>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) enum WorkspaceAction {
+    Register,
+    Status(String),
+    Release(String),
+}
+
+#[cfg(target_os = "linux")]
+impl WorkspaceAction {
+    fn apply(
+        self,
+        store: &mut SqliteStore,
+        ns: &Namespace,
+        grants: &std::collections::HashSet<String>,
+        args: Value,
+    ) -> Result<Value, AccessError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Register {
+            workspace_id: String,
+            registration_key: String,
+            directory: String,
+            preparation_revision: Option<String>,
+        }
+        let allowed = |id: &str| {
+            grants
+                .contains(id)
+                .then_some(())
+                .ok_or(AccessError::Forbidden)
+        };
+        let (id, entry, blockers) = match &self {
+            Self::Register => {
+                if args.get("preparation_revision").is_some_and(Value::is_null) {
+                    return Err(AccessError::InvalidRequest);
+                }
+                let input: Register =
+                    serde_json::from_value(args).map_err(|_| AccessError::InvalidRequest)?;
+                allowed(&input.workspace_id)?;
+                let entry = store.register_prepared(
+                    ns,
+                    &input.workspace_id,
+                    &input.registration_key,
+                    &input.directory,
+                    input.preparation_revision.as_deref(),
+                )?;
+                (input.workspace_id, entry, None)
+            }
+            Self::Status(reference) | Self::Release(reference) => {
+                if !crate::workspace::valid_id(reference) {
+                    return Err(AccessError::InvalidRequest);
+                }
+                let id = store.prepared_policy(ns, reference)?;
+                allowed(&id)?;
+                if matches!(self, Self::Release(_)) {
+                    if args != json!({"confirm_end_sessions":true}) {
+                        return Err(AccessError::InvalidRequest);
+                    }
+                    (
+                        id.clone(),
+                        store.release_prepared(ns, &id, reference, true)?,
+                        None,
+                    )
+                } else {
+                    let (entry, reasons) = store.prepared_status(ns, &id, reference)?;
+                    (id, entry, Some(reasons))
+                }
+            }
+        };
+        let state = if entry.released { "released" } else { "ready" };
+        let mut response = json!({"workspace_id":id,"workspace_ref":entry.reference,"state":state});
+        if let Some(reasons) = blockers {
+            response["blockers"] = json!(reasons);
+        }
+        Ok(response)
+    }
+}
+
 impl RunHandle {
     pub(crate) fn max_skill_page_size(&self) -> usize {
         self.shared
             .limits
             .max_page_size
             .min(crate::storage::skills::MAX_SKILLS)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn workspace_operation(
+        &self,
+        client: &AuthenticatedClient,
+        action: WorkspaceAction,
+        args: Value,
+    ) -> Result<Value, ServiceError> {
+        self.ensure_available()?;
+        let _permit = Arc::clone(&self.shared.intake)
+            .try_acquire_owned()
+            .map_err(|_| ServiceError::Unavailable)?;
+        let access = Arc::clone(&self.shared.access);
+        if serde_json::to_vec(&args)
+            .map_err(|_| AccessError::InvalidRequest)?
+            .len()
+            > access.request_limit()
+        {
+            return Err(AccessError::InvalidRequest.into());
+        }
+        let client = client.clone();
+        let available = Arc::clone(&self.shared.available);
+        self.shared
+            .database
+            .call(move |store| {
+                if !available.load(Ordering::Acquire) {
+                    return Err(ServiceError::Unavailable);
+                }
+                access
+                    .with_workspace_management(&client, |ns, grants| {
+                        action.apply(store, ns, grants, args)
+                    })
+                    .map_err(Into::into)
+            })
+            .await
     }
 
     pub(crate) async fn skill_operation(
@@ -1657,13 +1794,17 @@ pub(crate) fn open_owned_store(
     states: &[(String, PathBuf, PathBuf)],
     capacity: Option<&crate::storage::capacity::CapacityPolicy>,
 ) -> Result<OwnedStore, ServiceError> {
+    #[cfg(target_os = "linux")]
+    if let Some(registry) = registry {
+        registry.check_paths(path, states)?;
+    }
     if let Some(registry) = registry
         && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         registry.check_new_database(states)?;
     }
     let (guard, canonical) = lock_database(path)?;
-    let readonly = SqliteStore::open_read_only(&canonical)?;
+    let readonly = SqliteStore::open_read_only(&canonical, registry)?;
     if let Some(policy) = capacity {
         readonly.verify_capacity(policy)?;
     }
@@ -1679,6 +1820,10 @@ pub(crate) fn open_owned_store(
     };
     drop(readonly);
     let mut store = open_locked_store(&canonical, guard.file())?;
+    #[cfg(target_os = "linux")]
+    if let Some(registry) = registry {
+        registry.attach(&mut store)?;
+    }
     if let Some(owner) = &mut owner {
         owner.reconcile(&mut store)?;
     }
@@ -2243,6 +2388,26 @@ async fn preflight_backend(
 }
 
 async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), ServiceError> {
+    #[cfg(target_os = "linux")]
+    let prepared = shared
+        .workspaces
+        .as_ref()
+        .filter(|r| r.is_prepared(&job.workspace_id))
+        .map(|_| (job.namespace.clone(), job.run_id.clone()));
+    execute_job(shared, job).await?;
+    // All successful return paths have either completed journal settlement or retained
+    // uncertainty in storage. Only a terminal, independently settled use can be cleared.
+    #[cfg(target_os = "linux")]
+    if let Some((ns, run)) = prepared {
+        shared
+            .database
+            .call(move |store| store.settle_prepared_use(&ns, &run).map_err(Into::into))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn execute_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), ServiceError> {
     let manifest: Manifest = match serde_json::from_slice(&job.manifest) {
         Ok(value) => value,
         Err(_) => return finish_prelaunch(shared, &job, "invalid_execution_snapshot").await,
@@ -2256,6 +2421,30 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
         .is_some_and(|schema| !crate::validation::valid_schema(schema))
     {
         return finish_prelaunch(shared, &job, "invalid_execution_snapshot").await;
+    }
+    let mut expected_workspace = shared
+        .workspaces
+        .as_ref()
+        .and_then(|r| r.get(&job.workspace_id))
+        .cloned();
+    #[cfg(target_os = "linux")]
+    if shared
+        .workspaces
+        .as_ref()
+        .is_some_and(|r| r.is_prepared(&job.workspace_id))
+    {
+        let check = job.clone();
+        expected_workspace = shared
+            .database
+            .call(move |store| {
+                Ok(store
+                    .prepared_run_plan(&check.namespace, &check.run_id, &check.workspace_id, true)
+                    .ok())
+            })
+            .await?;
+        if expected_workspace.is_none() {
+            return finish_prelaunch(shared, &job, "workspace_unavailable").await;
+        }
     }
     if !matches!(manifest.version, 1 | 2)
         || (manifest.version == 2
@@ -2274,13 +2463,7 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
         || profile.backend.state_realm() != job.state_realm
         || manifest.independent_new_sessions != profile.backend.independent_new_sessions()
         || (profile.backend.requires_workspace() && manifest.workspace.is_none())
-        || manifest.workspace.as_ref().is_some_and(|workspace| {
-            shared
-                .workspaces
-                .as_ref()
-                .and_then(|registry| registry.get(&job.workspace_id))
-                != Some(workspace)
-        })
+        || manifest.workspace != expected_workspace
         || (manifest.resume != job.native_id.is_some())
     {
         return finish_prelaunch(shared, &job, "execution_snapshot_unavailable").await;
@@ -2512,6 +2695,11 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
     let launch_shutdown = shared.shutdown.clone();
     let access = Arc::clone(&shared.access);
     let input_len = manifest.prompt.len();
+    #[cfg(target_os = "linux")]
+    let prepared_plan = manifest
+        .workspace
+        .clone()
+        .filter(|p| p.prepared_ref.is_some());
     let launch = shared
         .database
         .call(move |store| {
@@ -2524,6 +2712,21 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
                     now,
                 )?;
                 return store.service_launch(&launch_job, now).map_err(Into::into);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(plan) = prepared_plan
+                && store
+                    .prepared_run_plan(
+                        &launch_job.namespace,
+                        &launch_job.run_id,
+                        &launch_job.workspace_id,
+                        true,
+                    )
+                    .as_ref()
+                    .ok()
+                    != Some(&plan)
+            {
+                return Err(ServiceError::Storage(StorageError::WorkspaceUnverified));
             }
             access
                 .with_launch(
@@ -2550,6 +2753,10 @@ async fn process_job(shared: &Arc<Shared>, job: ClaimedJob) -> Result<(), Servic
             return Ok(());
         }
         Ok(true) => {}
+        Err(ServiceError::Storage(StorageError::WorkspaceUnverified)) => {
+            return finish_journaled_prelaunch(shared, &job, "workspace_unavailable", &journal_key)
+                .await;
+        }
         Err(ServiceError::Access(AccessError::Forbidden | AccessError::Unauthenticated)) => {
             finish_prelaunch(shared, &job, "launch_not_authorized").await?;
             if let Some(key) = journal_key {

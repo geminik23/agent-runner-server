@@ -9,13 +9,6 @@ pub(crate) mod inbox;
 pub(crate) mod inputs;
 mod observations;
 #[cfg(target_os = "linux")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Registration stays internal until the execution and transport paths are connected"
-    )
-)]
 pub(crate) mod prepared;
 mod quarantine;
 mod queries;

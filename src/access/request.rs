@@ -9,6 +9,12 @@ use crate::storage::{HookRef, SkillRef};
 pub(crate) struct StartBody {
     pub profile_id: String,
     pub workspace_id: String,
+    #[serde(
+        default,
+        deserialize_with = "present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_ref: Option<String>,
     #[serde(default)]
     pub session: StartSession,
     pub input: StartInput,
@@ -34,6 +40,10 @@ pub(crate) struct StartBody {
     // Omitted and false must preserve the normalized bytes of existing requests.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_output: bool,
+}
+
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 fn deserialize_result_schema<'de, D: serde::Deserializer<'de>>(

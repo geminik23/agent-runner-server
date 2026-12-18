@@ -1,7 +1,7 @@
 //! Persistent installation ownership and an independent witness for database-only restores.
 use super::{
-    Directory, DirectoryFile, FileLock, MountEntry, MountRoot, ServiceError, lock_owner_file,
-    open_owner, private_directory, verify_owner,
+    Directory, DirectoryFile, FileLock, ServiceError, lock_owner_file, open_owner,
+    private_directory, verify_owner,
 };
 use crate::storage::Namespace;
 use std::{
@@ -16,25 +16,23 @@ const CURRENT: &str = ".agent-runner-current";
 const NEXT: &str = ".agent-runner-next";
 const INITIAL: &str = "00000000000000000000000000000000";
 
-// An ordinary parent could be selected by another installation without visiting its children.
-// A whole, unaliased mount makes that parent fail the existing nested mount check.
-fn isolated_mount(root: &Directory, mounts: &[u8]) -> Result<(), ServiceError> {
-    let mut found = false;
-    for line in mounts.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let (_, entry) = MountEntry::parse(line).map_err(|_| ServiceError::InvalidConfiguration)?;
-        if let MountRoot::Directory { device, root: base } = entry.root
-            && device == (libc::major(root.device), libc::minor(root.device))
-        {
-            if found || entry.point != root.path || base != Path::new("/") {
-                return Err(ServiceError::InvalidConfiguration);
-            }
-            found = true;
-        }
-    }
-    if !found {
+pub(crate) fn check_root(root: &Directory) -> Result<(), ServiceError> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::metadata(&root.path).map_err(invalid)?;
+    let mode = meta.permissions().mode();
+    // SAFETY: geteuid only reads the effective user ID.
+    if meta.uid() != unsafe { libc::geteuid() }
+        || mode & 0o700 != 0o700
+        || mode & 0o022 != 0
+        || !root.unchanged()
+    {
         return Err(ServiceError::InvalidConfiguration);
     }
-    Ok(())
+    reject_reserved_tree(
+        root.path
+            .parent()
+            .ok_or(ServiceError::InvalidConfiguration)?,
+    )
 }
 
 pub(crate) fn reject_reserved_tree(path: &Path) -> Result<(), ServiceError> {
@@ -65,19 +63,16 @@ fn unavailable<T>(_: T) -> ServiceError {
 }
 
 impl Anchor {
-    pub fn acquire(
-        root: Directory,
+    fn record(
+        root: &Directory,
         database: &Path,
         ownership: &Directory,
         id: &str,
-        revision: &str,
         ns: &Namespace,
-        fresh: bool,
-    ) -> Result<Self, ServiceError> {
-        private_directory(&root.path)?;
+    ) -> Result<serde_json::Value, ServiceError> {
+        check_root(root)?;
         private_directory(&ownership.path)?;
-        if !root.unchanged()
-            || !ownership.unchanged()
+        if !ownership.unchanged()
             || root.device == ownership.device
                 && (root.resource_path.starts_with(&ownership.resource_path)
                     || ownership.resource_path.starts_with(&root.resource_path))
@@ -90,8 +85,53 @@ impl Anchor {
         }
         let record = serde_json::json!({
             "database": database, "ownership": ownership, "root": root,
-            "workspace_id": id, "revision": revision, "owner": ns.owner_id, "client": ns.client_id
+            "workspace_id": id, "owner": ns.owner_id, "client": ns.client_id
         });
+        Ok(record)
+    }
+
+    pub fn has_evidence(root: &Directory) -> bool {
+        [OWNER,CURRENT,NEXT].iter().any(|name| !matches!(fs::symlink_metadata(root.path.join(name)), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+    }
+
+    // The diagnostic path must not create locks, advance a witness, or remove staging files.
+    pub fn inspect(
+        root: &Directory,
+        database: &Path,
+        ownership: &Directory,
+        id: &str,
+        ns: &Namespace,
+        identity: &[u8],
+        witness: &str,
+    ) -> Result<(), ServiceError> {
+        let record = Self::record(root, database, ownership, id, ns)?;
+        if serde_json::to_vec(&record).map_err(invalid)? != identity {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+        let owner =
+            open_owner(&root.path.join(OWNER))?.ok_or(ServiceError::InvalidConfiguration)?;
+        verify_owner(&owner, &record)?;
+        let mut current = String::new();
+        open_owner(&root.path.join(CURRENT))?
+            .ok_or(ServiceError::InvalidConfiguration)?
+            .take(33)
+            .read_to_string(&mut current)
+            .map_err(invalid)?;
+        if current != witness || open_owner(&root.path.join(NEXT))?.is_some() {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+        Ok(())
+    }
+
+    pub fn acquire(
+        root: Directory,
+        database: &Path,
+        ownership: &Directory,
+        id: &str,
+        ns: &Namespace,
+        fresh: bool,
+    ) -> Result<Self, ServiceError> {
+        let record = Self::record(&root, database, ownership, id, ns)?;
         let identity = serde_json::to_vec(&record).map_err(invalid)?;
         if identity.len() > 16_384 {
             return Err(ServiceError::InvalidConfiguration);
@@ -130,19 +170,6 @@ impl Anchor {
             anchor.write_new(CURRENT, INITIAL)?;
         }
         Ok(anchor)
-    }
-
-    pub fn require_isolated_mount(root: &Directory) -> Result<(), ServiceError> {
-        let mut bytes = Vec::new();
-        File::open("/proc/self/mountinfo")
-            .map_err(invalid)?
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(invalid)?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(ServiceError::InvalidConfiguration);
-        }
-        isolated_mount(root, &bytes)
     }
 
     pub fn child(&self, name: &str) -> Result<Directory, ServiceError> {
@@ -220,13 +247,12 @@ impl Anchor {
         let meta = file.metadata().map_err(unavailable)?;
         let locked = self.lock.file().metadata().map_err(unavailable)?;
         if (meta.dev(), meta.ino()) != (locked.dev(), locked.ino())
-            || !self.root.unchanged()
             || self.read(CURRENT)?.as_deref() != Some(expected)
             || self.read(NEXT)?.is_some()
         {
             return Err(ServiceError::InvalidConfiguration);
         }
-        private_directory(&self.root.path)?;
+        check_root(&self.root)?;
         verify_owner(&file, &self.record)
     }
 
@@ -247,27 +273,4 @@ impl Anchor {
 fn anchored(directory: &File, name: &str) -> PathBuf {
     use std::os::fd::AsRawFd;
     PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn prepared_mount_rejects_alias_and_ordinary_subdirectory() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut root = Directory::inspect(dir.path()).unwrap();
-        root.device = libc::makedev(8, 2);
-        root.path = "/isolated".into();
-        let one = "4 1 8:2 / /isolated rw - ext4 /dev/test rw\n";
-        isolated_mount(&root, one.as_bytes()).unwrap();
-        assert!(
-            isolated_mount(
-                &root,
-                format!("{one}5 1 8:2 /sub /alias rw - ext4 /dev/test rw\n").as_bytes()
-            )
-            .is_err()
-        );
-        root.path.push("sub");
-        assert!(isolated_mount(&root, one.as_bytes()).is_err());
-    }
 }

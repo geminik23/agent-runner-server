@@ -2156,7 +2156,7 @@ fn bounded_journal_checkpoints_preserve_database_rollback_detection() {
     drop(owner);
     drop(store);
     std::fs::write(&path, before).unwrap();
-    let store = SqliteStore::open_read_only(&path).unwrap();
+    let store = SqliteStore::open_read_only(&path, None).unwrap();
     let owner = registry.acquire_owner(&path, &[], &store).unwrap();
     assert!(owner.verify(&store).is_err());
 }
@@ -2294,7 +2294,7 @@ fn rejected_old_database_preserves_checkpoint_recovery_intent() {
     drop(store);
     let correct_database = std::fs::read(&path).unwrap();
     std::fs::write(&path, old_database).unwrap();
-    let readonly = SqliteStore::open_read_only(&path).unwrap();
+    let readonly = SqliteStore::open_read_only(&path, None).unwrap();
     assert!(registry.acquire_owner(&path, &[], &readonly).is_err());
     assert!(temp.path().join("owner/runner-journal.intent").exists());
     drop(readonly);

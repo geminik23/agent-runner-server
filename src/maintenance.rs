@@ -107,6 +107,8 @@ impl Maintenance {
         // Maintenance never claims jobs. It must remain available to settle a retired group.
         let mut owned = open_owned_store(database, registry.as_ref(), &states, None)?;
         owned.store.service_recover(ServiceClock::Wall)?;
+        #[cfg(target_os = "linux")]
+        owned.store.reconcile_prepared_uses()?;
         Ok(Self { owned, registry })
     }
 
@@ -124,10 +126,22 @@ impl Maintenance {
     /// Resolves the visible directory of a quarantined run's workspace from the current configuration.
     /// The stored workspace key names the resource below its mount root and is not a path to open.
     pub fn workspace_directory(&self, entry: &QuarantinedRun) -> Option<PathBuf> {
-        let plan = self
-            .registry
-            .as_ref()?
-            .get(entry.workspace_id.as_deref()?)?;
+        let registry = self.registry.as_ref()?;
+        let id = entry.workspace_id.as_deref()?;
+        #[cfg(target_os = "linux")]
+        if registry.is_prepared(id) {
+            let plan = self
+                .owned
+                .store
+                .prepared_run_plan(&entry.namespace, &entry.run_id, id, false)
+                .ok()?;
+            let session = entry.session_id.as_deref()?;
+            if plan.resource_key(session).ok().as_ref() != entry.workspace_key.as_ref() {
+                return None;
+            }
+            return plan.resource_path(session).ok();
+        }
+        let plan = registry.get(id)?;
         plan.resource_path(entry.session_id.as_deref()?).ok()
     }
 
@@ -195,6 +209,8 @@ impl Maintenance {
         if let Some(owner) = &mut self.owned.workspace {
             owner.reconcile(&mut self.owned.store)?;
         }
+        #[cfg(target_os = "linux")]
+        self.owned.store.reconcile_prepared_uses()?;
         Ok(outcome)
     }
 }

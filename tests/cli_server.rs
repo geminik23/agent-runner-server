@@ -342,6 +342,431 @@ async fn start_fixture(root: &Path, port: u16) -> (ChildGuard, reqwest::Client, 
     (child, client, url, bearer)
 }
 
+fn prepared_fixture(root: &Path) -> Value {
+    let mut cfg: Value =
+        serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
+    for (id, mode) in [("jobs", 0o755), ("other", 0o700)] {
+        let path = root.join(id);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        cfg["workspaces"]["entries"].as_array_mut().unwrap().push(json!({"id":id,"revision":"v1","access":"exclusive","location":{"kind":"prepared","root":id,"max_active":3,"max_history":10,"owner_id":"owner","client_id":"client"}}));
+    }
+    cfg["profiles"][0]["workspaces"] = json!(["a", "jobs", "other"]);
+    for (id, byte, client) in [("manager", "08", "client"), ("foreign", "09", "different")] {
+        let secret = root.join(id.to_owned() + ".key");
+        std::fs::write(&secret, byte.repeat(32)).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cfg["clients"].as_array_mut().unwrap().push(json!({"credential_id":id,"generation":"v1","owner_id":"owner","client_id":client,"secret_file":secret,"scopes":["workspace_manage"],"managed_workspace_ids":if id=="manager" {vec!["jobs"]} else {vec![]},"profiles":[]}));
+    }
+    cfg
+}
+
+#[tokio::test]
+async fn prepared_overlap_rejected_before_any_ownership_writes() {
+    use std::fs;
+    let (temp, _cleanup, _, _) = isolated_fixture();
+    let root = temp.path();
+    let config = root.join("config.json");
+    let original = prepared_fixture(root);
+    fs::create_dir(root.join("jobs/sub")).unwrap();
+    std::os::unix::fs::symlink(root.join("jobs"), root.join("alias")).unwrap();
+    for (kind, path) in [
+        ("static", "jobs/sub"),
+        ("static", "alias"),
+        ("root", "jobs/sub"),
+        ("owner", "jobs"),
+        ("native", "home"),
+        ("database", "jobs/state.sqlite"),
+    ] {
+        let mut cfg = original.clone();
+        match kind {
+            "static" => cfg["workspaces"]["entries"][0]["location"]["path"] = json!(path),
+            "root" => cfg["workspaces"]["entries"][3]["location"]["root"] = json!(path),
+            "owner" => cfg["workspaces"]["ownership_directory"] = json!(path),
+            "native" => cfg["workspaces"]["entries"][2]["location"]["root"] = json!(path),
+            _ => cfg["database"] = json!(path),
+        }
+        fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let output = isolated_command(root)
+            .args(["quarantine", "list"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{kind}");
+        for name in [
+            "runs.sqlite",
+            "jobs/state.sqlite",
+            "jobs/.agent-runner-prepared",
+            "owner/runner-owner.json",
+            "other/.agent-runner-prepared",
+        ] {
+            assert!(!root.join(name).exists(), "{kind} wrote {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_crash_recovery_checks_the_child_and_rejects_stale_queued_credentials() {
+    use std::fs;
+    let (temp, _cleanup, port, _) = isolated_fixture();
+    let root = temp.path();
+    let mut cfg = prepared_fixture(root);
+    cfg["run"]["max_workers"] = json!(1);
+    cfg["profiles"][1]["workspaces"] = json!(["jobs"]);
+    let config = root.join("config.json");
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let exe = root.join("fake-claude");
+    let script = fs::read_to_string(&exe).unwrap().replace(
+        "printf x >>",
+        "echo $$ > starting.pid\nmv starting.pid running.pid\nexec sleep 30\nprintf x >>",
+    );
+    fs::write(exe, script).unwrap();
+    let (mut child, client, url, bearer) = start_fixture(root, port).await;
+    let manager = format!("manager.{}", "08".repeat(32));
+    let mut refs = Vec::new();
+    for name in ["active", "waiting", "moved"] {
+        fs::create_dir(root.join("jobs").join(name)).unwrap();
+        let reply = client
+            .post(format!("{url}/v1/workspaces"))
+            .bearer_auth(&manager)
+            .json(&json!({"workspace_id":"jobs","directory":name,"registration_key":name}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        refs.push(reply["workspace_ref"].as_str().unwrap().to_owned());
+    }
+    let request = |profile: &str, index: usize| json!({"profile_id":profile,"workspace_id":"jobs","workspace_ref":refs[index],"idempotency_key":profile,"input":{"request":"inspect"}});
+    let run = rest_start(&client, &url, &bearer, &request("claude", 0), 202).await;
+    let marker = root.join("jobs/active/running.pid");
+    let wait = |marker: PathBuf, present: bool| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while marker.exists() != present {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait(marker.clone(), true).await;
+    let pid = fs::read_to_string(marker)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let queued = rest_start(&client, &url, &bearer, &request("codex", 1), 202).await;
+    let mut replaced = request("codex", 2);
+    replaced["idempotency_key"] = json!("replaced");
+    let stale = rest_start(&client, &url, &bearer, &replaced, 202).await;
+    fs::rename(root.join("jobs/moved"), root.join("jobs/original")).unwrap();
+    fs::create_dir(root.join("jobs/moved")).unwrap();
+    let confirm = json!({"confirm_end_sessions":true});
+    for reference in &refs {
+        let response = client
+            .post(format!("{url}/v1/workspaces/{reference}/release"))
+            .bearer_auth(&manager)
+            .json(&confirm)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 409);
+    }
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    wait(PathBuf::from(format!("/proc/{pid}")), false).await;
+    cfg["clients"][0]["generation"] = json!("replacement");
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let (child, client, url, bearer) = start_fixture(root, port).await;
+    wait_for_outcome(
+        &client,
+        &url,
+        &bearer,
+        queued["run_id"].as_str().unwrap(),
+        "revoked",
+        "failed",
+    )
+    .await;
+    wait_for_outcome(
+        &client,
+        &url,
+        &bearer,
+        stale["run_id"].as_str().unwrap(),
+        "replaced",
+        "failed",
+    )
+    .await;
+    let status = format!("{url}/v1/workspaces/{}", refs[2]);
+    let moved = client
+        .get(status)
+        .bearer_auth(&manager)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        moved["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("identity_unverified"))
+    );
+    let outcome = client
+        .get(format!(
+            "{url}/v1/runs/{}/result",
+            stale["run_id"].as_str().unwrap()
+        ))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        outcome.to_string().contains("workspace_unavailable"),
+        "{outcome}"
+    );
+    fs::remove_dir(root.join("jobs/moved")).unwrap();
+    fs::rename(root.join("jobs/original"), root.join("jobs/moved")).unwrap();
+    assert!(!root.join("fake-codex.calls").exists());
+    let status = format!("{url}/v1/workspaces/{}", refs[0]);
+    let view = client
+        .get(&status)
+        .bearer_auth(&manager)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(view["blockers"], json!(["recovery_required"]));
+    stop_live_daemon(child).await;
+    let list = isolated_command(root)
+        .args(["quarantine", "list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains("jobs/active"),
+        "{list:?}"
+    );
+    let result = isolated_command(root)
+        .args([
+            "quarantine",
+            "release",
+            run["run_id"].as_str().unwrap(),
+            "--confirm-no-cli-process",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let (child, client, url, _) = start_fixture(root, port).await;
+    for reference in refs {
+        let response = client
+            .post(format!("{url}/v1/workspaces/{reference}/release"))
+            .bearer_auth(&manager)
+            .json(&confirm)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    stop_live_daemon(child).await;
+}
+
+#[tokio::test]
+async fn prepared_directory_runs_resumes_and_releases_across_transports_and_restart() {
+    use std::fs;
+    let (temp, _cleanup, port, _) = isolated_fixture();
+    let root = temp.path();
+    let mut cfg = prepared_fixture(root);
+    let config = root.join("config.json");
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let agent = root.join("fake-codex");
+    let script = fs::read_to_string(&agent).unwrap().replace(
+        "printf x >>",
+        "grep -qx prepared-only marker.txt || exit 19\nprintf x >>",
+    );
+    fs::write(agent, script).unwrap();
+    let (daemon, client, url, bearer) = start_fixture(root, port).await;
+    let job = root.join("jobs/incident-42");
+    fs::create_dir(&job).unwrap();
+    fs::write(job.join("marker.txt"), "prepared-only\n").unwrap();
+    let manager = format!("manager.{}", "08".repeat(32));
+    let registration =
+        json!({"workspace_id":"jobs","directory":"incident-42","registration_key":"first"});
+    let endpoint = format!("{url}/v1/workspaces");
+    assert_eq!(
+        client
+            .post(&endpoint)
+            .bearer_auth(&bearer)
+            .json(&registration)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let register = || {
+        client
+            .post(&endpoint)
+            .bearer_auth(&manager)
+            .json(&registration)
+            .send()
+    };
+    let (one, two) = tokio::join!(register(), register());
+    let entry: Value = one.unwrap().json().await.unwrap();
+    assert_eq!(entry["state"], "ready", "{entry}");
+    assert_eq!(two.unwrap().json::<Value>().await.unwrap(), entry);
+    let reference = entry["workspace_ref"].as_str().unwrap();
+    let status = format!("{endpoint}/{reference}");
+    let release = format!("{status}/release");
+    assert_eq!(
+        client
+            .get(&status)
+            .bearer_auth(format!("foreign.{}", "09".repeat(32)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let mut request = json!({"profile_id":"codex","workspace_id":"jobs","idempotency_key":"analyze","input":{"request":"inspect"}});
+    rest_start(&client, &url, &bearer, &request, 400).await;
+    for invalid in [Value::Null, json!(""), json!("../a")] {
+        request["workspace_ref"] = invalid;
+        rest_start(&client, &url, &bearer, &request, 400).await;
+    }
+    request["workspace_ref"] = json!(reference);
+    request["workspace_id"] = json!("a");
+    rest_start(&client, &url, &bearer, &request, 400).await;
+    request["workspace_id"] = json!("jobs");
+    rest_start(&client, &url, &manager, &request, 403).await;
+    let first = rest_start(&client, &url, &bearer, &request, 202).await;
+    let replay = mcp(&client, &url, &bearer, "agents_start", request.clone()).await;
+    assert_eq!(replay["run_id"], first["run_id"]);
+    assert_eq!(replay["replay"], true);
+    wait_success(
+        &client,
+        &url,
+        &bearer,
+        first["run_id"].as_str().unwrap(),
+        "new",
+    )
+    .await;
+    let mut conflict = request.clone();
+    conflict["workspace_ref"] = json!("another");
+    rest_start(&client, &url, &bearer, &conflict, 409).await;
+    stop_live_daemon(daemon).await;
+    let before = fs::read(root.join("runs.sqlite")).unwrap();
+    let doctor = isolated_command(root)
+        .args(["doctor", "--storage", "--json"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success(), "{doctor:?}");
+    assert_eq!(fs::read(root.join("runs.sqlite")).unwrap(), before);
+    cfg["clients"][1]["generation"] = json!("rotated");
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let (daemon, client, url, bearer) = start_fixture(root, port).await;
+    let mut follow = request.clone();
+    for (key, session) in [
+        (
+            "second",
+            json!({"mode":"resume","session_id":first["session_id"]}),
+        ),
+        (
+            "third",
+            json!({"mode":"resume_native","native_id":"12345678-1234-4234-8234-123456789abc"}),
+        ),
+    ] {
+        follow["idempotency_key"] = json!(key);
+        follow["session"] = session;
+        let receipt = mcp(&client, &url, &bearer, "agents_start", follow.clone()).await;
+        assert_eq!(receipt["session_id"], first["session_id"]);
+        wait_success(
+            &client,
+            &url,
+            &bearer,
+            receipt["run_id"].as_str().unwrap(),
+            key,
+        )
+        .await;
+    }
+    assert_eq!(fs::read(root.join("fake-codex.calls")).unwrap(), b"xxx");
+    assert_eq!(
+        client
+            .post(&release)
+            .bearer_auth(&manager)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let view = client
+                .get(&status)
+                .bearer_auth(&manager)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            if view["blockers"] == json!([]) {
+                break;
+            }
+            assert_eq!(view["blockers"], json!(["unsettled"]));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let confirm = json!({"confirm_end_sessions":true});
+    let released = client
+        .post(&release)
+        .bearer_auth(&manager)
+        .json(&confirm)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(released["state"], "released");
+    assert!(job.join("marker.txt").is_file());
+    fs::remove_dir_all(job).unwrap();
+    stop_live_daemon(daemon).await;
+    let (daemon, client, url, bearer) = start_fixture(root, port).await;
+    assert_eq!(
+        client
+            .post(&release)
+            .bearer_auth(&manager)
+            .json(&confirm)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        released
+    );
+    assert_eq!(
+        rest_start(&client, &url, &bearer, &request, 200).await["run_id"],
+        first["run_id"]
+    );
+    follow["idempotency_key"] = json!("after");
+    assert_eq!(
+        rest_start(&client, &url, &bearer, &follow, 409).await["error"]["code"],
+        "workspace_released"
+    );
+    stop_live_daemon(daemon).await;
+}
+
 #[tokio::test]
 async fn capacity_limits_skip_full_groups_and_expire_unstarted_cli_runs() {
     for workers in [1, 2] {

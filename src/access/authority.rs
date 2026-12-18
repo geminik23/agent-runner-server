@@ -29,6 +29,7 @@ impl CredentialSecret {
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     OperationsRead,
+    WorkspaceManage,
     RunStart,
     RunRead,
     RunCancel,
@@ -99,6 +100,7 @@ pub struct ClientRegistration {
     namespace: Namespace,
     scopes: HashSet<Scope>,
     profiles: HashSet<String>,
+    managed_workspace_ids: HashSet<String>,
     destinations: HashSet<String>,
     reconciliation_destinations: HashSet<String>,
 }
@@ -119,9 +121,16 @@ impl ClientRegistration {
             namespace,
             scopes: scopes.into_iter().collect(),
             profiles: profiles.into_iter().collect(),
+            managed_workspace_ids: HashSet::new(),
             destinations: HashSet::new(),
             reconciliation_destinations: HashSet::new(),
         }
+    }
+
+    /// Limits workspace management to these policies, independently of execution grants.
+    pub fn with_managed_workspace_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.managed_workspace_ids = ids.into_iter().collect();
+        self
     }
 
     /// Grants access to server-owned destination identifiers.
@@ -274,6 +283,10 @@ impl ClientAccessControl {
                 || registration.namespace.owner_id.is_empty()
                 || registration.namespace.client_id.is_empty()
                 || registration
+                    .managed_workspace_ids
+                    .iter()
+                    .any(|id| !valid_identifier(id) || id.len() > limits.max_identifier_bytes)
+                || registration
                     .profiles
                     .iter()
                     .any(|id| !profile_map.contains_key(id))
@@ -397,7 +410,23 @@ impl ClientAccessControl {
         client: &AuthenticatedClient,
         body: &[u8],
     ) -> Result<AuthorizedStart, AccessError> {
-        self.with_start(client, body, |_, _, _, _, authorize| authorize())
+        self.with_start(client, body, |_, _, _, request, authorize| {
+            if request.workspace_ref.is_some() {
+                return Err(AccessError::InvalidRequest);
+            }
+            authorize()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_workspace_management<T>(
+        &self,
+        client: &AuthenticatedClient,
+        operation: impl FnOnce(&Namespace, &HashSet<String>) -> Result<T, AccessError>,
+    ) -> Result<T, AccessError> {
+        let registry = self.registry.read().map_err(|_| AccessError::Unavailable)?;
+        let grant = self.registration(&registry, client, &[Scope::WorkspaceManage])?;
+        operation(&grant.namespace, &grant.managed_workspace_ids)
     }
 
     pub(crate) fn with_start<T>(
@@ -423,6 +452,10 @@ impl ClientAccessControl {
             serde_json::from_value(value).map_err(|_| AccessError::InvalidRequest)?;
         if !valid_identifier(&request.profile_id)
             || !valid_identifier(&request.workspace_id)
+            || request
+                .workspace_ref
+                .as_ref()
+                .is_some_and(|v| !valid_identifier(v) || v.len() > self.limits.max_identifier_bytes)
             || request.profile_id.len() > self.limits.max_identifier_bytes
             || request.workspace_id.len() > self.limits.max_identifier_bytes
             || request.idempotency_key.is_empty()

@@ -60,6 +60,36 @@ After the first run finishes, replace `S1` with its actual session ID. Both resu
 
 Dummy returns a scripted answer; this tests identity, not recall. For an already registered native conversation, `{"mode":"resume_native","native_id":"..."}` can replace the `session` value. Keep the original profile revision, workspace and skill bundle. The server does not silently replace a missing native conversation with a new one.
 
+## Prepared workspaces
+
+With the [prepared policy](configuration.md#externally-prepared-directories) configured, a trusted preparer creates `jobs/incident-42` and finishes preparing its contents. Do not replace, repurpose or remove the directory from before registration until release is confirmed. The runner verifies directory identity, **not** a commit, file contents or immutability. Use host controls if those guarantees matter.
+
+1. Send this JSON to `POST /v1/workspaces` with the preparer's bearer token. Only a direct child name is accepted. The name, registration key and optional `preparation_revision` each use 1–128 ASCII letters, digits, `_` or `-`. The revision is a caller-supplied label. Omit it rather than sending `null`.
+
+```json
+{"workspace_id":"analysis","directory":"incident-42","registration_key":"register-42","preparation_revision":"snapshot-42"}
+```
+
+A successful response contains `workspace_id`, `workspace_ref` and `state`. Save the reference. If the response is lost, repeat the identical registration key and body to recover the same reference and its current state. This does not start a run. Changing the input under that key or registering the same name again with a new key is a conflict.
+
+2. Replace `ws_example` with the returned reference and `codex` with an authorized profile. Send to `POST /v1/runs` or MCP `agents_start`:
+
+```json
+{"profile_id":"codex","workspace_id":"analysis","workspace_ref":"ws_example","idempotency_key":"review-42","input":{"request":"Review the failure in the supplied sources."}}
+```
+
+The CLI starts in `jobs/incident-42`, not `jobs`. Keep both IDs on [resume](#replay-vs-resume), with a new run key. A different agent needs a new session. `workspace_ref` is mandatory for prepared policies and invalid for all other workspace types. A key replay recovers the original receipt; it does not re-enter the directory.
+
+3. `GET /v1/workspaces/{workspace_ref}` reports the registration state and `blockers`. `ready` is a registration state, not permission to delete files. Wait for `queued`, `running` or `unsettled` work. For `recovery_required` check [offline maintenance](operations.md#failures-cancellation-and-quarantine); for `identity_unverified` preserve the original directory and check its identity. An empty list is not a release.
+
+4. Stop issuing work. To end future runs and resumes for **all** sessions bound to this registration, send the following JSON to `POST /v1/workspaces/{workspace_ref}/release`:
+
+```json
+{"confirm_end_sessions":true}
+```
+
+Busy requests fail without cancelling work or scheduling a later release. Only `state: released` confirms handback. Repeating the release is safe even after external removal. The runner does not delete files, native history or past receipts. The preparer decides whether to keep the files and checks for other users before disposal.
+
 ## Reading an outcome
 
 Poll `GET /v1/runs/{run_id}` with a bounded wait. `queued`, `preparing` and `running` are nonterminal. Stop at `succeeded`, `failed`, `cancelled`, `timed_out` or `interrupted`. A successful execution does not establish that an answer is correct or an external action succeeded.
@@ -81,6 +111,9 @@ REST errors include a code, for example `{"error":{"code":"idempotency_conflict"
 | 401 / 403 | `unauthenticated` / `forbidden` | Bearer credential, scopes and grants |
 | 404 | `not_found` | ID and caller namespace |
 | 409 | `idempotency_conflict`, `session_busy`, `session_incompatible` | Original request, active turn, profile and session bindings |
+| 409 | `workspace_in_use`, `workspace_released` | Inspect blockers or register a new directory; never repurpose the old reference |
+| 429 | `workspace_capacity`, `workspace_history_capacity` | Release unused registrations or review the cumulative history limit, respectively |
+| 503 | `workspace_unverified` | Check identity, access and recovery evidence before retrying |
 | 429 | `queue_full`, `request_rate`, `request_capacity`, `delivery_quota` | Global outstanding limit, transport pressure or delivery quota; a full resource group alone does not reject admission |
 
 If admission is uncertain, repeat the **same** request and key. Do not interpret a lost response as permission to create a new run. Deduplicating submissions does not guarantee exactly-once external effects.
@@ -91,6 +124,9 @@ If admission is uncertain, repeat the **same** request and key. Do not interpret
 |---|---|---|
 | `GET /v1/agents` | `agents_list` | `run_start` |
 | `GET /v1/agents/capabilities` | `agents_capabilities` | `run_start` |
+| `POST /v1/workspaces` | REST only | `workspace_manage` and policy grant |
+| `GET /v1/workspaces/{workspace_ref}` | REST only | `workspace_manage` and policy grant |
+| `POST /v1/workspaces/{workspace_ref}/release` | REST only | `workspace_manage` and policy grant |
 | `POST /v1/runs` | `agents_start` | `run_start` plus applicable session, skill and hook scopes |
 | `GET /v1/runs/{run_id}` | `runs_get` | `run_read` |
 | `GET /v1/runs/{run_id}/result` | `runs_result` | `run_read` |

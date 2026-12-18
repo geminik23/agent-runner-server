@@ -958,6 +958,27 @@ async fn rest(State(shared): State<Arc<Shared>>, request: Request) -> Response {
             Err(e) => response(e.into()),
         };
     }
+    #[cfg(target_os = "linux")]
+    if let ["", "v1", "workspaces", rest @ ..] = path.as_slice() {
+        if request.uri().query().is_some() {
+            return response(ApiError::invalid());
+        }
+        use crate::application::WorkspaceAction;
+        let action = match (method, rest) {
+            (&Method::POST, []) => WorkspaceAction::Register,
+            (&Method::GET, [id]) => WorkspaceAction::Status((*id).to_owned()),
+            (&Method::POST, [id, "release"]) => WorkspaceAction::Release((*id).to_owned()),
+            _ => return response(ApiError::new(StatusCode::NOT_FOUND, "not_found")),
+        };
+        return match shared
+            .handle
+            .workspace_operation(&principal.client, action, body)
+            .await
+        {
+            Ok(value) => json_response(StatusCode::OK, &value),
+            Err(error) => response(error.into()),
+        };
+    }
     let (name, args) = match (method, path.as_slice()) {
         (&Method::GET, ["", "v1", "agents"]) => ("agents_list", json!({})),
         (&Method::GET, ["", "v1", "agents", "capabilities"]) => ("agents_capabilities", json!({})),
